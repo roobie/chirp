@@ -48,7 +48,6 @@ Out:
 - Design and the child units are in DESIGN.md and PLAN.md.
 
 ## Next
-Every child is delivered. One criterion is open: issue 20 closes with the release that carries its fix, and cutting a release is outside this milestone. Finalize after the next release (chirp-release skill), or once BR rewords that criterion.
 
 ## Evidence
 <!-- Proof against success_criteria: test runs, commits, measurements. -->
@@ -64,6 +63,7 @@ Every child is delivered. One criterion is open: issue 20 closes with the releas
 - upstream-watch (U-RSCO6736MTAJIN76) delivered: chirp tools/pins/watch.janet lists newer tags, moved branches, zig releases and the feeds' recent items, reading only; its ordering is tested; the release preflight runs it.
 - pins-skill (U-3TUKHKIY6OR6IOHO) delivered: .agents/skills/chirp-pins/SKILL.md holds both procedures, each step with its guard or marked by hand. Wave C is complete.
 - pin-bump-proof (U-U5QZHBUMGYEWICHC) delivered: jsec moved from 9b57288 to v0.2.0-interim1 (commit 195deb4) by a separate agent following the chirp-pins skill; the patch guard stopped the first build, both windows patches and the reconstructed license were retired, and five corrections went into the skill; ci run 45449392321 on main green on all targets. Wave D is complete.
+- Issue 20 closed by release 0.13.2 (run 45497827737) with a Shipped comment; GitHub milestone 0.13.2 closed. Every success criterion now has its proof in this Evidence.
 
 ## Harvest
 <!-- Candidates found along the way. Finalize promotes or drops every unchecked item:

@@ -29,11 +29,11 @@ Out: forks of janet or spork; jsys (D-HCB4FUBWJ2TJFZGI); janet-pm, until B-DZXWH
 <!-- One line per success criterion, each naming its newest proof, then the latest release. Earlier lines are in this file's history (dev-proc dig U-72DAK2PC7YHCMNVN), the changelog and the releases page. -->
 - Runs HTTPS client and server with nothing else installed: the smoke checks https-get and https-server pass with each release binary on a bare runner of its own platform (linux x64 and arm64, macOS arm64, windows x64), with trust from the OS only; ci run 44917829007 on main, release run 44779178595.
 - SQLite, zlib-format compression and TOML in the same binary: the smoke checks sqlite, zip, gzip and toml pass on the same four runners in the same runs.
-- Release binaries for linux x64/arm64 (static musl), macOS arm64 and windows x64: v0.13.1 ships the four, with a NOTICES file each, SHA256SUMS and SHA256SUMS.sig (10 assets).
-- Each target built twice with matching sha256: the compare job of every ci run, a release's included; run 44779178595 for 0.13.1.
-- Build-provenance attestation: the release workflow attests every asset; `gh attestation verify chirp-0.13.1-linux-x64 --repo roobie/chirp` succeeds (checked 2026-11-24).
+- Release binaries for linux x64/arm64 (static musl), macOS arm64 and windows x64: v0.13.2 ships the four, with a NOTICES file each, SHA256SUMS and SHA256SUMS.sig (10 assets).
+- Each target built twice with matching sha256: the compare job of every ci run, a release's included; run 45497827737 for 0.13.2.
+- Build-provenance attestation: the release workflow attests every asset; `gh attestation verify chirp-0.13.2-linux-x64 --repo roobie/chirp` succeeds (checked 2026-11-26).
 - Marked unofficial: the README's third paragraph, and the smoke driver's version check requires "unofficial build" in the identity line that `--version` and the REPL banner print.
-- Release 0.13.1: https://github.com/roobie/chirp/releases/tag/v0.13.1 (run 44779178595, d74b08e); 10 assets, Latest, notes carry the changelog; #22 closed with Shipped comment, milestone 0.13.1 closed; self-update 0.13.0 -> 0.13.1 on linux-x64 shows the import hint; pages 44784681434 green
+- Release 0.13.2: https://github.com/roobie/chirp/releases/tag/v0.13.2 (run 45497827737, 87a0f7b); 10 assets, Latest, notes carry the changelog; #20 closed with Shipped comment, milestone 0.13.2 closed; self-update 0.13.1 -> 0.13.2 on linux-x64; pages 45724236940 green
 
 ## Harvest
 
@@ -148,3 +148,4 @@ Out: forks of janet or spork; jsys (D-HCB4FUBWJ2TJFZGI); janet-pm, until B-DZXWH
 - 2026-11-24 milestone maintainability wave C: c-warnings, skill-install-parent-links (issue 20), upstream-watch and the chirp-pins skill delivered
 - 2026-11-24 milestone maintainability wave D: jsec at v0.2.0-interim1 by the chirp-pins skill, both jsec windows patches retired; the milestone waits only for the release that closes issue 20
 - 2026-11-24 cutting 0.13.2: the skill install refuses a link above the skill dir (issue 20) and jsec moves to v0.2.0-interim1
+- 2026-12-01 0.13.2 published by BR's tag; release run 45497827737 green, issue 20 and milestone 0.13.2 closed, self-update from 0.13.1 checked; main moves to 0.14.0-dev; the :chirp pin is 0.13.2
