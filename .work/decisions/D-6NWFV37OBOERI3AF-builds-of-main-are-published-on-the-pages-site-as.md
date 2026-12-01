@@ -17,7 +17,7 @@ refs:
 # D-6NWFV37OBOERI3AF Builds of main are published on the Pages site as a signed, release-shaped latest tree
 
 ## Context
-The owner wants a download of main between releases, for example to try a dev-proc change with `chirp --dev-proc --install`. Builds exist only as CI artifacts, which need a GitHub login and expire. GitHub immutable releases are on for this repo, so a rolling release that is replaced on every push cannot exist. The site itself follows main on every green push (D-7TDUEHUOFXPTSQCE); this record is about the build it carries.
+The owner wants a download of main between releases, for example to try a dev-proc change with `chirp --dev-proc --install`. Builds exist only as CI artifacts, which need a GitHub login and expire. GitHub immutable releases are on for this repo, so a rolling release that is replaced on every push cannot exist. The site itself follows main's tip and nothing else (D-2JITFP2OLG7ZO2TL); this record is about the build it carries.
 
 ## Decision
 The site carries a signed tree shaped like a release under `latest/`, which `chirp --self-update --channel main` reads from `https://roobie.github.io/chirp/latest`, for the build of the commit it was published from. The tree is signed by the same script that signs releases, with a key of its own, and the site has a plain page that says what the build is and links its files. A commit whose version has no `-` suffix is a release cut, not a build of main, and gets no tree.
@@ -32,7 +32,7 @@ The site carries a signed tree shaped like a release under `latest/`, which `chi
 
 ## Consequences
 - Every main build reports the same `X.Y.Z-dev` version. `--self-update --force` installs a build of the same version, and `--output` saves any verified build, so a later build is taken by asking; `--force` still refuses an older version, so it cannot downgrade; a plain `--self-update --check` cannot tell one main build from another.
-- A release deploy has no main build, so `latest/` is absent from the site until the next push to main. The push that moves main to the next `-dev` normally follows a release within minutes. A release run publishes only if the tagged commit is still main's tip; when main has moved on, the newer deploy already carries the release and the tag's run publishes nothing, so it cannot put an older site over it.
+- The release cut's commit has no `-` suffix, so its deploy carries no `latest/` tree until the next push to main; the move to the next `-dev` normally follows a release within minutes. A release run never deploys the site (D-2JITFP2OLG7ZO2TL), so it cannot remove the tree of a build of main that is already published.
 - Only the newest build of main is kept: the site is replaced whole on every deploy, so there is no history of main builds to bisect.
 - A workflow_run workflow always runs on the default branch, so the `github-pages` environment allows only the branch main (checked through the API), which is why a manual run on any other ref publishes nothing. The `main-build` environment holds the signing secret and allows main only.
 - The main-build files are attested by the signing job, so `gh attestation verify` works on them as on a release.

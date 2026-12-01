@@ -1,23 +1,21 @@
 name: pages
 
-# The site describes what users can download, so it is published when that
-# changes, and only ever for the tip of main:
-#  - a tag's release run succeeded and the tagged commit is still main's tip:
-#    the site, built by the binary it shipped. When main has moved on, the
-#    newer deploy already carries the release;
-#  - CI succeeded for a push to main that is still its tip: the site again, and
-#    with it a signed "latest" tree of that build, so a build of main can be
+# The site always reflects the tip of main, and only main publishes it:
+#  - CI succeeded for a push to main that is still its tip: the site, and with
+#    it a signed "latest" tree of that build, so a build of main can be
 #    downloaded and installed with chirp --self-update --channel main --force.
 #    A push that changed only .work/ built nothing, so it publishes nothing;
 #  - a manual run on main: the same for its tip. Pages only deploys main, so a
 #    manual run on any other ref publishes nothing.
-# The CI of a feature branch or pull request, and a dry run of the release
-# workflow, publish nothing.
+# The CI of a feature branch or pull request publishes nothing. A release run
+# never starts this workflow: its tagged commit was main's tip when pushed, so
+# its CI run already published it, and a deploy of its own would replace the
+# whole site, latest tree included. See D-2JITFP2OLG7ZO2TL.
 on:
-  # Every CI and release run reaches the plan job, which is where a run is
-  # accepted or not; the branch filter of this trigger is not relied on.
+  # Every CI run reaches the plan job, which is where a run is accepted or
+  # not; the branch filter of this trigger is not relied on.
   workflow_run:
-    workflows: [release, ci]
+    workflows: [ci]
     types: [completed]
   workflow_dispatch:
 
@@ -40,8 +38,6 @@ jobs:
       # The commit to publish, and the run whose artifacts hold its binaries.
       sha: ${{ steps.plan.outputs.sha }}
       run_id: ${{ steps.plan.outputs.run_id }}
-      # Whether the site carries the signed latest tree of a build of main.
-      main_build: ${{ steps.plan.outputs.main_build }}
       # A manual run has no CI run to take binaries from, so it builds them.
       needs_ci: ${{ steps.plan.outputs.needs_ci }}
     steps:
@@ -62,37 +58,33 @@ jobs:
           UPSTREAM_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          publish=true main_build=false needs_ci=false sha=$SHA run_id=$RUN_ID
+          publish=true needs_ci=false sha=$SHA run_id=$RUN_ID
           if [ "$EVENT" = workflow_dispatch ]; then
-            needs_ci=true main_build=true
+            needs_ci=true
             if [ "$REF_TYPE" != branch ] || [ "$REF_NAME" != main ]; then
               echo "::notice::only main is deployed, and this run is on $REF_NAME"
               publish=false
             fi
           else
             sha=$UPSTREAM_SHA run_id=$UPSTREAM_RUN_ID
-            # The release workflow's manual runs are dry runs, so only pushes count.
-            # A release run on a push is a tag's, because a tag is all it triggers on.
-            if [ "$UPSTREAM_CONCLUSION" != success ] || [ "$UPSTREAM_EVENT" != push ] ||
-               [ "$UPSTREAM_REPO" != "$GH_REPO" ]; then
+            # Only a push to main publishes. The trigger names ci alone, so a
+            # run of any other workflow here is a mistake and publishes nothing.
+            if [ "$UPSTREAM_NAME" != ci ] || [ "$UPSTREAM_CONCLUSION" != success ] ||
+               [ "$UPSTREAM_EVENT" != push ] || [ "$UPSTREAM_REPO" != "$GH_REPO" ] ||
+               [ "$UPSTREAM_BRANCH" != main ]; then
               publish=false
-            elif [ "$UPSTREAM_NAME" = ci ]; then
-              main_build=true
-              [ "$UPSTREAM_BRANCH" = main ] || publish=false
-              # A push that changed only .work/ has a green CI run that built
-              # nothing (the changes job in ci.yml). There is nothing to
-              # publish: the site keeps serving the last built commit, whose
-              # binaries are what this commit's would be.
-              if [ "$publish" = true ] &&
-                 [ "$(gh api "repos/$GH_REPO/actions/runs/$run_id/artifacts" --jq .total_count)" = 0 ]; then
-                echo "::notice::CI run $run_id built nothing, so nothing is published"
-                publish=false
-              fi
+            # A push that changed only .work/ has a green CI run that built
+            # nothing (the changes job in ci.yml). There is nothing to
+            # publish: the site keeps serving the last built commit, whose
+            # binaries are what this commit's would be.
+            elif [ "$(gh api "repos/$GH_REPO/actions/runs/$run_id/artifacts" --jq .total_count)" = 0 ]; then
+              echo "::notice::CI run $run_id built nothing, so nothing is published"
+              publish=false
             fi
           fi
           # Runs finish out of order. An older push whose CI finished after a
-          # newer one's, or a tag older than the commit main has moved to, would
-          # replace the newer site. The deploy job checks this again when it starts.
+          # newer one's would replace the newer site. The deploy job checks
+          # this again when it starts.
           if [ "$publish" = true ]; then
             tip=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
             if [ "$tip" != "$sha" ]; then
@@ -104,7 +96,6 @@ jobs:
             echo "publish=$publish"
             echo "sha=$sha"
             echo "run_id=$run_id"
-            echo "main_build=$main_build"
             echo "needs_ci=$needs_ci"
           } >> "$GITHUB_OUTPUT"
 
@@ -122,7 +113,6 @@ jobs:
     if: >-
       always() &&
       needs.plan.outputs.publish == 'true' &&
-      needs.plan.outputs.main_build == 'true' &&
       (needs.ci.result == 'success' || needs.plan.outputs.needs_ci == 'false')
     runs-on: ubuntu-24.04
     environment: main-build
@@ -206,8 +196,7 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
           fetch-depth: 0
-      # From the CI run behind this publish: this run's own (manual), the
-      # release run's, or the push's.
+      # From the CI run behind this publish: this run's own (manual) or the push's.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: chirp-*-a

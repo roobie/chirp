@@ -5,7 +5,7 @@ description: The full procedure for releasing chirp - preflight, cutting the ver
 
 # chirp-release
 
-A release is a `v*` tag pushed by a maintainer. `.github/workflows/release.yml` runs the full CI on the tagged commit, ships those exact bytes, signs `SHA256SUMS` with the key of the `release` environment, creates the GitHub release and closes the milestone. `pages.yml` then rebuilds the site. Every installed `chirp --self-update` picks the release up, so a bad release reaches users. The procedure exists to avoid that.
+A release is a `v*` tag pushed by a maintainer. `.github/workflows/release.yml` runs the full CI on the tagged commit, ships those exact bytes, signs `SHA256SUMS` with the key of the `release` environment, creates the GitHub release and closes the milestone. Every installed `chirp --self-update` picks the release up, so a bad release reaches users. The procedure exists to avoid that.
 
 Read these first; this skill applies them and does not override them:
 - D-MB5WIOASYBDI7AEB: the tag is a human step. Tooling edits files only and never tags, commits or pushes a tag.
@@ -87,7 +87,7 @@ Failures and what to do:
 - **A signing or verify failure in `package` on a tag:** the secret does not match `src/chirp/release-key.pem`. Stop and tell BR; never ship around it. On a manual run it signs with a throwaway key, so the same failure there is a bug in the signing code, not a wrong secret.
 - **A `ci` failure on the tag when main's CI was green:** treat it as a real failure (flaky or not), diagnose before any rerun.
 
-After `release` succeeds, `pages` starts on its own (`workflow_run`); watch it too.
+`release` does not deploy the site; `pages` follows main's tip only, from main's CI runs.
 
 ## 5. Verify
 
@@ -102,7 +102,7 @@ Record each result; these are the release's evidence.
    ./chirp-PREV-linux-x64 --self-update     # updated chirp PREV -> X.Y.Z
    ./chirp-PREV-linux-x64 --version         # chirp X.Y.Z …
    ```
-4. **Pages:** the `pages` run after the release is green.
+4. **Pages:** the `pages` run after the release cut's `ci` run on main is green (the cut has no `-dev`, so it carries no `latest/` tree; the next `-dev` push restores it).
 
 ## 6. Next -dev
 
