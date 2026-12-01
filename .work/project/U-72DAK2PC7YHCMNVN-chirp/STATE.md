@@ -149,3 +149,4 @@ Out: forks of janet or spork; jsys (D-HCB4FUBWJ2TJFZGI); janet-pm, until B-DZXWH
 - 2026-11-24 milestone maintainability wave D: jsec at v0.2.0-interim1 by the chirp-pins skill, both jsec windows patches retired; the milestone waits only for the release that closes issue 20
 - 2026-11-24 cutting 0.13.2: the skill install refuses a link above the skill dir (issue 20) and jsec moves to v0.2.0-interim1
 - 2026-12-01 0.13.2 published by BR's tag; release run 45497827737 green, issue 20 and milestone 0.13.2 closed, self-update from 0.13.1 checked; main moves to 0.14.0-dev; the :chirp pin is 0.13.2
+- 2026-12-01 milestone maintainability delivered and closed: all eleven criteria met, 0.13.2 shipped issue 20; D-IEIQM7DAHYINFF36 records its rule
