@@ -2,6 +2,11 @@
 
 Instructions for every agent working in this repo. Claude-specific working rules are in `.claude/CLAUDE.md`.
 
+## Dog-fooding
+
+**Use `chirp` for scripting** - don't reach for python or javascript or other scripting runtimes
+unless for reference purposes or strictly necessary because of gaps in `chirp`.
+
 ## Tech debt
 
 **Definition of "tech debt"**
