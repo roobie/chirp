@@ -48,9 +48,10 @@
       (when (>= (length h) 3) (add "host-name" (bounded h)))))
   (def secret-name (peg/compile (rules :secret-env-name)))
   (def min-len (rules :min-secret-length))
+  (def public-name (tabseq [n :in (get rules :public-env-names [])] n true))
   (eachp [k v] env
     (when (peg/find secret-name k)
-      (add "env-secret-name" (bounded k))
+      (unless (public-name k) (add "env-secret-name" (bounded k)))
       (when (>= (length v) min-len) (add "env-secret-value" v true))))
   needles)
 

@@ -4,7 +4,8 @@
 
 (def rules (parse (slurp "tools/leakcheck/rules.jdn")))
 (def env {"HOME" "/srv/alice-home" "USER" "alice" "PATH" "/usr/bin"
-          "MY_API_TOKEN" "s3cr3t-value-123" "SHORT_TOKEN" "abc"})
+          "MY_API_TOKEN" "s3cr3t-value-123" "SHORT_TOKEN" "abc"
+          "GH_TOKEN" "gh-value-4567890"})
 (def needles (lc/build-needles rules env "box1.example.org"))
 
 (var failures 0)
@@ -25,7 +26,9 @@
 (check "user as word" (rules-of "owner alice here") @["host-user"])
 (check "user inside word ignored" (rules-of "malice aliceson") @[])
 (check "hostname and short name" (rules-of "box1 and box1.example.org") @["host-name" "host-name" "host-name"])
-(check "secret env name" (rules-of "GH_TOKEN=$MY_API_TOKEN") @["env-secret-name"])
+(check "secret env name" (rules-of "X=$MY_API_TOKEN") @["env-secret-name"])
+(check "public env name ignored" (rules-of "GH_TOKEN: ${{ github.token }}") @[])
+(check "public env name's value flagged" (rules-of "GH_TOKEN=gh-value-4567890") @["env-secret-value"])
 (check "secret env value" (rules-of "key s3cr3t-value-123") @["env-secret-value"])
 (check "short secret value ignored" (rules-of "abc") @[])
 (check "non-secret env ignored" (rules-of "PATH /usr/bin") @[])

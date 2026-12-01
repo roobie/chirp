@@ -39,7 +39,7 @@ push; watch the ci run of the pushed tip and its pages run, then curl latest/lat
      - [ ] backlog: …    → record backlog
      - [ ] process: …    → retrospective (change the process, or drop it)
 -->
-- [ ] process: leakcheck blocked pages.yml for its existing GH_TOKEN names because this host exports GH_TOKEN (L-EGSSVSI3WKR7ORNR); committed with GH_TOKEN unset for the hook. The learning's claim that pages.yml avoids the name is stale
+- [x] process: (fixed by U-5FIQDXVPQ4CZQKKH, public env names) leakcheck blocked pages.yml for its existing GH_TOKEN names because this host exports GH_TOKEN (L-EGSSVSI3WKR7ORNR); committed with GH_TOKEN unset for the hook. The learning's claim that pages.yml avoids the name is stale
 
 ## Log
 - 2026-12-01 initialized

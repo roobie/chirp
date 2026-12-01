@@ -13,4 +13,8 @@
  # their names and values are both flagged.
  :secret-env-name (+ "TOKEN" "SECRET" "PASSWORD" "PASSWD" "API_KEY" "APIKEY"
                      "PRIVATE_KEY" "CREDENTIAL")
+ # Exact names that a public tool defines, so naming one says nothing about a
+ # host: gh reads GH_TOKEN, and GitHub Actions provides GITHUB_TOKEN. The name
+ # is not flagged; a value set on this host still is.
+ :public-env-names ["GH_TOKEN" "GITHUB_TOKEN"]
  :min-secret-length 8}
