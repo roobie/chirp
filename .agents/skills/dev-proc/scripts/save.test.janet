@@ -144,11 +144,19 @@
         (ok (dp c "phase" id "finalize"))
         (check (= "task/alpha: phase finalize" (first (subjects c))))
         (check (= (string "Work: " id) (trailers c)))
-        # a forced forward phase override carries (forced) in the saved commit subject
+        # a forced forward phase override carries (forced) in the subject and the reason in the save commit body
         (def unready (string/trim ((ok (dp c "new" "task" "forced-one" "--id")) :stdout)))
-        (ok (dp c "phase" unready "execute" "--force"))
+        (def missing-reason (dp c "phase" unready "execute" "--force"))
+        (check (= 2 (missing-reason :status)) (string/format "%q" missing-reason))
+        (def forced-exec (ok (dp c "phase" unready "execute" "--force" "--reason" "spike before criteria")))
+        (check (string/find "Force reason recorded in save commit: spike before criteria" (forced-exec :stdout)) (forced-exec :stdout))
         (check (= "task/forced-one: phase execute (forced)" (first (subjects c))))
-        (ok (dp c "phase" unready "finalize" "--force"))
+        (def full-msg (git-of c "log" "-1" "--format=%B"))
+        (check (string/find "Force reason: spike before criteria" full-msg) full-msg)
+        (check (= (string "Work: " unready) (trailers c)))
+        (check (not (string/find "## Notes" (slurp (string (unit-dir c unready "forced-one") "/STATE.md")))))
+        (ok (dp c "phase" unready "finalize" "--force" "--reason" "wrapping up spike"))
+        (check (string/find "Force reason: wrapping up spike" (git-of c "log" "-1" "--format=%B")))
         (ok (dp c "close" unready))
         (def decision (string/trim ((ok (dp c "record" "decision" "A call" "--read-if" "x" "--id")) :stdout)))
         (check (= (string decision ": record") (first (subjects c))))
@@ -156,6 +164,14 @@
         (def backlog (string/trim ((ok (dp c "record" "backlog" "Later" "--id")) :stdout)))
         (ok (dp c "priority" backlog "3"))
         (check (= (string backlog ": priority") (first (subjects c))))
+        (ok (dp c "hold" backlog "needs owner review"))
+        (check (= (string backlog ": hold") (first (subjects c))))
+        (check (= "" (trailers c)))
+        (ok (dp c "release" backlog))
+        (ok (dp c "hold" id "needs owner approval"))
+        (check (= (string id " task/alpha: hold") (first (subjects c))))
+        (check (= (string "Work: " id) (trailers c)))
+        (ok (dp c "release" id))
         (ok (dp c "note" backlog "something"))
         (check (= (string backlog ": note") (first (subjects c))))
         (def old-dir (unit-dir c id "alpha"))
@@ -1110,13 +1126,44 @@
         (check (some |(string/find "task/closed-log: close" ($ "subject")) cl-commits) (string/format "%q" cl-commits))
         # Non-active label is rejected with exit 2
         (def by-lbl (dp c "log" "task/closed-log"))
-        (check (= 2 (by-lbl :status)) (string/format "%q" by-lbl))))))
+        (check (= 2 (by-lbl :status)) (string/format "%q" by-lbl))
+        # --since-state works on saved out-of-band root even with GIT_DIR pointing elsewhere
+        (def ss0 (json/decode ((ok (run-in hook-env (c :base) "log" active "--since-state" "--json" "--root" (c :root))) :stdout)))
+        (check (= "ok" (ss0 "status")) (string/format "%q" ss0))
+        (check (= 0 (ss0 "total")) (string/format "%q" ss0))
+        # A Work: commit in the saved root touching DESIGN.md (not STATE.md) shows up in --since-state
+        (def design-file (string (unit-dir c active "active-log") "/DESIGN.md"))
+        (spit design-file "# Design\n")
+        (ok (dp c "save" active "--message" "add design"))
+        (def ss1 (json/decode ((ok (run-in hook-env (c :base) "log" active "--since-state" "--json" "--root" (c :root))) :stdout)))
+        (check (= "ok" (ss1 "status")) (string/format "%q" ss1))
+        (check (= 1 (ss1 "total")) (string/format "%q" ss1))
+        (check (deep= @["add design"] (map |($ "subject") (ss1 "commits"))))))))
+
+(test "phase --force on a failing save does not claim recorded and includes the reason in recovery guidance"
+  (fn []
+    (with-saved-root
+      (fn [c]
+        (def id (string/trim ((ok (dp c "new" "task" "hook-fail" "--id")) :stdout)))
+        # Detach HEAD so save/commit fails after STATE.md is written.
+        (git-of c "checkout" "--detach" "HEAD")
+        (def r (ok (dp c "phase" id "execute" "--force" "--reason" "owner's \"urgent\" bypass")))
+        (check (not (string/find "recorded in save commit" (r :stdout))) (r :stdout))
+        (check (string/find "the change is made but not saved" (r :stderr)) (r :stderr))
+        (check (string/find "--message " (r :stderr)) (r :stderr))
+        (check (string/find "Force reason: owner'\\''s \"urgent\" bypass" (r :stderr)) (r :stderr))
+        # Recovering on the branch with the suggested message preserves the reason.
+        (git-of c "checkout" "-")
+        (ok (dp c "save" "--message" "task/hook-fail: phase execute (forced) — Force reason: owner's \"urgent\" bypass"))
+        (def msg (git-of c "log" "-1" "--format=%B"))
+        (check (string/find "Force reason: owner's \"urgent\" bypass" msg) msg)
+        (check (= (string "Work: " id) (trailers c)))))))
 
 (import ./dev-proc :as devproc)
 
 # A command that changes the work dir must run under the lock and save; the commands that do not are
 # named here, so that a new one fails until somebody has decided which it is.
-(def READ-ONLY ["status" "directives" "find" "check" "check-msg" "trailers" "log" "dig" "hooks" "report"])
+(def READ-ONLY ["status" "directives" "find" "check" "bind" "check-msg" "trailers" "log" "dig" "hooks" "report"])
 
 (test "every command is marked as changing the work dir or is a known read-only one"
   (fn []
