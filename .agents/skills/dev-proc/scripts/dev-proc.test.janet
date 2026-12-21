@@ -8,6 +8,7 @@
 # The person's own global git config names their real directives channel. No test reads it: a run
 # that needs a global config gives it its own.
 (os/setenv "GIT_CONFIG_GLOBAL" "/dev/null")
+(os/setenv "GIT_CONFIG_NOSYSTEM" "1")
 (os/setenv "DEV_PROC_DIRECTIVES" nil)
 (each [k v] [["NAME" "Test"] ["EMAIL" "test@example.com"]]
   (os/setenv (string "GIT_AUTHOR_" k) v)
@@ -760,7 +761,7 @@
   [task old backlog])
 
 (def PLAIN-ENV
-  {:env {"PATH" (os/getenv "PATH") "HOME" (os/getenv "HOME") "GIT_CONFIG_GLOBAL" "/dev/null"}})
+  {:env {"PATH" (os/getenv "PATH") "HOME" (os/getenv "HOME") "GIT_CONFIG_GLOBAL" "/dev/null" "GIT_CONFIG_NOSYSTEM" "1"}})
 
 # git reads this as "the repo belongs to someone else", as it does for a second user.
 (def REFUSING-ENV
@@ -2435,7 +2436,7 @@
 
 (defn directives-env [dir file]
   {:env {"PATH" (os/getenv "PATH") "HOME" (os/getenv "HOME") "GIT_CONFIG_GLOBAL" "/dev/null"
-         "DEV_PROC_DIRECTIVES" file}})
+         "GIT_CONFIG_NOSYSTEM" "1" "DEV_PROC_DIRECTIVES" file}})
 
 (test "without the setting status says nothing and directives exits nonzero naming it"
   (fn []
@@ -2542,7 +2543,7 @@
         (def config (string dir "-gitconfig"))
         (spit config "[dev-proc]\n\tdirectives = /nonexistent-dev-proc-test/a.jsonl\n")
         (defer (os/rm config)
-          (def env {:env {"PATH" (os/getenv "PATH") "HOME" (os/getenv "HOME") "GIT_CONFIG_GLOBAL" config}})
+          (def env {:env {"PATH" (os/getenv "PATH") "HOME" (os/getenv "HOME") "GIT_CONFIG_GLOBAL" config "GIT_CONFIG_NOSYSTEM" "1"}})
           (def j (json/decode (string ((run-with env dir "status" "--json") :stdout)) true))
           (check (= "git-config" (get-in j [:directives :source])) (string/format "%q" (j :directives)))
           (def f (json/decode (string ((run-with env dir "status" "--json" "--directives" "/nonexistent-dev-proc-test/b.jsonl") :stdout)) true))
@@ -3623,7 +3624,7 @@
         (same-set ["task/elsewhere"] (values-of dir "phase" "--root" other "") "--root")
         (same-set ["task/elsewhere"] (values-of dir "phase" (string "--root=" other) "") "--root=")
         (def env {:env {"PATH" (os/getenv "PATH") "HOME" (os/getenv "HOME") "GIT_CONFIG_GLOBAL" "/dev/null"
-                        "DEV_PROC_ROOT" other}})
+                        "GIT_CONFIG_NOSYSTEM" "1" "DEV_PROC_ROOT" other}})
         (same-set ["task/elsewhere"] ((completed env dir "phase" "") :values) "DEV_PROC_ROOT")
         (same-set [] (values-of dir "phase" "--root" (string dir "/nonexistent") "") "a root that is not there")
         (same-set [] ((completed {:env (merge-into @{} (env :env) {"DEV_PROC_ROOT" "relative"})} dir "phase" "") :values)
@@ -3663,7 +3664,7 @@
                                "PATH" (string bin ":" (os/getenv "PATH")) "HOME" home
                                "XDG_CONFIG_HOME" (string home "/config") "XDG_DATA_HOME" (string home "/data")
                                "XDG_CACHE_HOME" (string home "/cache") "XDG_STATE_HOME" (string home "/state")
-                               "GIT_CONFIG_GLOBAL" "/dev/null"}))
+                               "GIT_CONFIG_GLOBAL" "/dev/null" "GIT_CONFIG_NOSYSTEM" "1"}))
     (def [o e] (ev/with-deadline 60 (ev/gather (ev/read (p :out) :all) (ev/read (p :err) :all))))
     {:status (os/proc-wait p) :lines (filter |(not (empty? $)) (string/split "\n" (string o))) :err (string e)}))
 

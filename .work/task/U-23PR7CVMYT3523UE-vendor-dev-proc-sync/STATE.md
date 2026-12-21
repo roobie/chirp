@@ -6,7 +6,7 @@ owner:
   - claude
 created: 2026-12-21
 success_criteria:
-  - .agents/skills/dev-proc matches upstream commit 21782b4537d1 via vendor-dev-proc
+  - .agents/skills/dev-proc matches upstream commit ae8e97d4ed77 via vendor-dev-proc
   - leakcheck (staged and all, normal and env -i), skillcheck, env -i chirp tools/test.janet, dev-proc check, and site build/check all pass
   - chirp-release SKILL.md, site/dev-proc.md, and CHANGELOG.md reflect the updated dev-proc workflow
   - CI on GitHub passes across all build, compare, smoke, wasm, and checks jobs
@@ -15,10 +15,10 @@ success_criteria:
 # task/vendor-dev-proc-sync
 
 ## Purpose
-Sync the vendored dev-proc skill from upstream commit 21782b4537d1 and update chirp's own release skill, site page, and changelog to match.
+Sync the vendored dev-proc skill from upstream commit ae8e97d4ed77 and update chirp's own release skill, site page, and changelog to match.
 
 ## Scope
-In: sync `.agents/skills/dev-proc` from upstream `21782b4537d1` via `vendor-dev-proc`; update `.agents/skills/chirp-release/SKILL.md`, `site/dev-proc.md`, and `CHANGELOG.md` to match the updated dev-proc workflow.
+In: sync `.agents/skills/dev-proc` from upstream `ae8e97d4ed77` via `vendor-dev-proc`; update `.agents/skills/chirp-release/SKILL.md`, `site/dev-proc.md`, and `CHANGELOG.md` to match the updated dev-proc workflow.
 Out: edits to `.agents/skills/dev-proc` inside this repo (one-way vendored per D-RFPRKKRRWYW54RHC); cutting a release.
 
 ## Context & constraints
@@ -28,7 +28,7 @@ D-RFPRKKRRWYW54RHC makes `.agents/skills/dev-proc` a one-way mirror whose commit
 Push `vendor-dev-proc` branch, watch GitHub CI across all targets, then finalize and integrate.
 
 ## Evidence
-- Synced `.agents/skills/dev-proc` via `vendor-dev-proc` (`vendored dev-proc from upstream 21782b4537d1`).
+- Synced `.agents/skills/dev-proc` via `vendor-dev-proc` (`vendored dev-proc from upstream ae8e97d4ed77`).
 - `chirp tools/leakcheck/leakcheck.janet staged`, `all`, and `env -i PATH="$PATH" chirp tools/leakcheck/leakcheck.janet all`: 0 findings.
 - `chirp tools/skillcheck/skillcheck.janet`: ok; `dev-proc check` and `DEV_PROC_STRICT=1 dev-proc check --staged --hook`: `ok (1 root)`.
 - `env -i PATH="$PATH" chirp tools/test.janet`: all 18 suites passed in 64.9s (`dev-proc.test.janet` 41.0s, `save.test.janet` 64.9s).
