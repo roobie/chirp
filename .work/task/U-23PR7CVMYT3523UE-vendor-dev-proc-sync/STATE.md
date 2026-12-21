@@ -1,5 +1,5 @@
 ---
-phase: execute
+phase: finalize
 parent: U-72DAK2PC7YHCMNVN
 owner:
   - BR
@@ -25,14 +25,14 @@ Out: edits to `.agents/skills/dev-proc` inside this repo (one-way vendored per D
 D-RFPRKKRRWYW54RHC makes `.agents/skills/dev-proc` a one-way mirror whose commit names the upstream commit its tree matches. Public-repo checks (`leakcheck`, `skillcheck`, `env -i chirp tools/test.janet`, `site/build.janet`, and full 5-target CI) must all pass.
 
 ## Next
-Push `vendor-dev-proc` branch, watch GitHub CI across all targets, then finalize and integrate.
 
 ## Evidence
 - Synced `.agents/skills/dev-proc` via `vendor-dev-proc` (`vendored dev-proc from upstream ae8e97d4ed77`).
 - `chirp tools/leakcheck/leakcheck.janet staged`, `all`, and `env -i PATH="$PATH" chirp tools/leakcheck/leakcheck.janet all`: 0 findings.
 - `chirp tools/skillcheck/skillcheck.janet`: ok; `dev-proc check` and `DEV_PROC_STRICT=1 dev-proc check --staged --hook`: `ok (1 root)`.
 - `env -i PATH="$PATH" chirp tools/test.janet`: all 18 suites passed in 64.9s (`dev-proc.test.janet` 41.0s, `save.test.janet` 64.9s).
-- `chirp site/build.janet` rendered 16 pages; `site/check.janet` reported 0 page/link/ID errors (only the 2 expected `--wasm` items without a local wasm build); `skills/collect` collected 16 shipped files and `skill-script` resolved `scripts/dev-proc.janet`.
+- `chirp site/build.janet` rendered 16 pages; `site/check.janet` reported 0 page/link/ID errors; `skills/collect` collected 16 shipped files and `skill-script` resolved `scripts/dev-proc.janet`.
+- GitHub CI run `50772258844` on `vendor-dev-proc` (`2739557`): green across all 18 jobs (`checks` on pinned `chirp 0.13.2`, all 5 targets × 2 reproducible builds, `compare`, `smoke` on linux-x64/linux-arm64/macos-arm64/windows-x64, and `wasm` + site check).
 
 ## Harvest
 <!-- Candidates found along the way. Finalize promotes or drops every unchecked item:
