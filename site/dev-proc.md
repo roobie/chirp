@@ -16,8 +16,8 @@ It is a convention plus a script, not a service. The script is [`dev-proc.janet`
 
 **Harvest is how knowledge survives the deletion.** While working, anything that looks like a decision, a learning or deferred work goes onto the unit's Harvest list the moment it is noticed. Finalize refuses to close a unit until every item is recorded or dropped. Abandoned work is closed too, but always with a decision record that says why. That "why" is the most useful thing it leaves behind.
 
-**Ids, not names, and trailers, not memory.** Every record has an id such as `U-F35YV2DPMJION4EG`, 80 random bits, so parallel branches never collide. Every commit carries a `Work: U-…` trailer. Deleted unit files stay in git history, and `dev-proc dig <id>` finds the commits and prints the last version of the files.
+**Ids, not names, and trailers, not memory.** Every record has an id such as `U-F35YV2DPMJION4EG`, 80 random bits, so parallel branches never collide. Every commit carries a `Work: U-…` trailer, and git history is the unit's chronological log (`dev-proc log <unit>`). Deleted unit files stay in git history, and `dev-proc dig <id>` finds the commits and prints the last version of the files.
 
 ## Why it is shaped this way
 
-The process grew out of handing work between sessions that start from nothing. A plan kept only in the conversation is lost when the conversation ends, and documentation that no command checks goes stale. dev-proc keeps both on disk, small, checked by `dev-proc check` in a commit hook, and tied to commits by the trailer. It costs a few lines per commit. In return, any session can start from `dev-proc status` and know where things stand.
+The process grew out of handing work between sessions that start from nothing. A plan kept only in the conversation is lost when the conversation ends, and documentation that no command checks goes stale. dev-proc keeps both on disk, small, checked by `dev-proc check` in a commit hook, and tied to commits by the trailer. It costs a trailer per commit. In return, any session can start from `dev-proc status` and know where things stand.

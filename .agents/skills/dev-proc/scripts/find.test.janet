@@ -69,6 +69,13 @@
     (eq (find/find-records corpus "") @[])
     (eq (find/find-records corpus "  ?! -- ") @[])))
 
+(test "a record's other fields, such as a decision's importance, pass through to its hit"
+  (fn []
+    (def ranked (map |(if (= ($ :id) "D-SHADER") (merge $ {:importance "cornerstone"}) $) corpus))
+    (def hits (find/find-records ranked "shader"))
+    (eq (ids hits) @["D-SHADER" "L-WGSL"])
+    (eq (map |($ :importance) hits) @["cornerstone" nil])))
+
 (test "no records"
   (fn [] (eq (find/find-records @[] "anything") @[])))
 

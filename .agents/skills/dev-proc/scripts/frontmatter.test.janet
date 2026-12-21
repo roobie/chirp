@@ -27,6 +27,11 @@
 (test "returns the whole text as body when there is no front matter"
   (fn [] (eq (f/parse-doc "Hello") {:fm nil :body "Hello"})))
 
+(test "split-doc leaves the block undecoded"
+  (fn []
+    (eq (f/split-doc "---\na:\n  b: 1\n---\nBody") {:raw "a:\n  b: 1" :body "Body"})
+    (eq (f/split-doc "Hello") {:raw nil :body "Hello"})))
+
 (test "parses scalars"
   (fn [] (eq (f/parse-doc "---\ntitle: Hello\n---\nBody") {:fm @[@["title" "Hello"]] :body "Body"})))
 
@@ -118,6 +123,31 @@
     (each v ["accepted" "2026-10-25" "changing a shader" "running the bench [threads]" "crates/sim/src/rng.rs#Rng" "U-ABC"]
       (eq (f/yaml-scalar v) v)
       (eq (f/yaml-scalar v true) v))))
+
+(test "a priority is 0 or one to six digits without a leading zero"
+  (fn []
+    (each v ["0" "1" "10" "123456"] (unless (f/valid-priority? v) (error v)))
+    (each v ["" "00" "007" "1234567" "-1" "1.5" "high" " 2"] (when (f/valid-priority? v) (error v)))))
+
+(test "some-str keeps a non-empty string only"
+  (fn []
+    (eq (f/some-str "a") "a")
+    (eq (f/some-str "") nil)
+    (eq (f/some-str nil) nil)))
+
+(test "line scanners read \\n and \\r as line ends"
+  (fn []
+    (eq (f/line-start? "a\nb" 2) true)
+    (eq (f/line-start? "a\rb" 2) true)
+    (eq (f/line-start? "ab" 1) false)
+    (eq (f/eol "ab\ncd" 0) 2)
+    (eq (f/eol "ab" 0) 2)
+    (eq (f/skip-ws "  \t x" 0) 4)))
+
+(test "word? is ASCII letters, digits and underscore"
+  (fn []
+    (eq (map f/word? [(chr "a") (chr "Z") (chr "5") (chr "_")]) @[true true true true])
+    (eq (map f/word? [(chr "-") (chr "$") 32]) @[false false false])))
 
 (when (> failures 0)
   (eprint failures " test(s) failed")

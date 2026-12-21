@@ -1,6 +1,6 @@
 # Ranks durable records (decisions, learnings) against a free-text "what I am about to do" query.
 # SQLite FTS5 (porter stemmer, bm25) does the matching; nothing here stems or scores by hand.
-# Records are tables { :id :kind :title :read-if [string ...] }.
+# Records are tables { :id :kind :title :read-if [string ...] }; other fields pass through to the hits.
 (import sqlite3)
 
 (def- cue-weight 2)
