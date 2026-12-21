@@ -31,18 +31,26 @@
   [s]
   (and (string? s) (not (some control? s))))
 
+(defn- printable?
+  "Whether `s` is a string with at least one printable non-space byte (so collapsing control chars and
+  whitespace still leaves text)."
+  [s]
+  (and (string? s) (truthy? (some |(and (> $ 32) (not= $ 127)) s))))
+
 (def VERBS
   "What each verb takes: the kinds of target it acts on (U unit, B backlog item), and its payload fields
   beyond verb, on and checkout, each a check, with :optional for one that may be absent."
   (let [text (fn [v] (and (string? v) (<= (length v) TEXT-CAP)))
+        reason (fn [v] (and (text v) (printable? v)))
         number? (fn [v] (or (nil? v) (and (string? v) (peg/match digits-peg v))))]
     {"phase" {:on "U" :fields {"from" {:check (fn [v] (and (plain? v) (<= (length v) 32)))}
                                "to" {:check |(and (string? $) (index-of $ ["initialize" "execute" "finalize"]))}}
-              :supersedes true}
+              :supersedes "phase"}
      "note" {:on "UB" :fields {"text" {:check text}}}
-     "priority" {:on "B" :fields {"from" {:check number?} "to" {:check number?}} :supersedes true}
+     "priority" {:on "B" :fields {"from" {:check number?} "to" {:check number?}} :supersedes "priority"}
      "drop" {:on "B" :fields {"why" {:check text :optional true}}}
-     "release" {:on "UB" :fields {"from" {:check |(= $ "owner")}} :supersedes true}}))
+     "hold" {:on "UB" :fields {"reason" {:check reason}} :supersedes "gate"}
+     "release" {:on "UB" :fields {"from" {:check |(= $ "owner")}} :supersedes "gate"}}))
 
 (def SKIP-WORDS
   "Why a line is skipped, in the order they are reported."
@@ -304,14 +312,18 @@
   (def drops-claimed @{})
   (def ds (array ;directives))
   (defn later-same [d]
-    (find |(and (> ($ :index) (d :index)) (= ($ :verb) (d :verb)) (= ($ :on) (d :on))) ds))
+    (when-let [group ((VERBS (d :verb)) :supersedes)]
+      (find |(and (> ($ :index) (d :index))
+                  (= ((VERBS ($ :verb)) :supersedes) group)
+                  (= ($ :on) (d :on)))
+            ds)))
   (seq [d :in ds]
     (def commit (when (world :history) ((world :commit) (d :id))))
     (def found ((world :mark) d))
     (def unknown (= found :unknown))
     (def mark (unless unknown found))
     (def pending (if (world :linked) :pending-main :pending))
-    (def later (when ((VERBS (d :verb)) :supersedes) (later-same d)))
+    (def later (later-same d))
     (cond
       commit [d :applied nil commit]
       (and (not (world :history)) mark (or (not= (d :verb) "drop") (= mark :closed))) [d :applied]
@@ -405,5 +417,6 @@
             "phase" (string " " (arrow))
             "priority" (string " " (arrow))
             "note" (string " \"" (escape (p "text")) "\"")
+            "hold" (string " \"" (escape (p "reason")) "\"")
             "drop" (if (p "why") (string " (" (escape (p "why")) ")") "")
             "")))

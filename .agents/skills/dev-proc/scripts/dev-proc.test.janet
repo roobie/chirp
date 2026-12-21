@@ -1,5 +1,7 @@
 #!/usr/bin/env chirp
 # Run: chirp dev-proc.test.janet   (exits non-zero on failure)
+(import lexbor)
+(import md4c)
 (import spork/json)
 (import spork/sh)
 (import ./dev-proc :as dp)
@@ -112,7 +114,7 @@
         (check (not (string/find "Zqxv" ((run dir "status" "--json" "--detail") :stdout))))
         # global options and end-of-options still work
         (check (= 0 ((run dir "status" "--root" (string dir "/.work")) :status)))
-        (check (= 0 ((run dir "record" "learning" "Dash" "--read-if" "x" "--" "--bogus") :status)))))))
+        (check (= 0 ((run dir "record" "learning" "--read-if" "x" "--" "--bogus") :status)))))))
 
 (test "find lists matching records with their cues, as text and JSON"
   (fn []
@@ -1171,7 +1173,16 @@
         (check (string/find "is past the 64 MiB one command may read" (big :stderr)) (big :stderr))
         (def big-log (run dir "log" t))
         (check (not= 0 (big-log :status)))
-        (check (string/find "is past the 64 MiB one command may read" (big-log :stderr)) (big-log :stderr))))))
+        (check (string/find "is past the 64 MiB one command may read" (big-log :stderr)) (big-log :stderr))
+        # --since-state stays advisory on budget overflow: exit 0 with incomplete-history outcome
+        (def big-audit (ok (run dir "log" t "--since-state")))
+        (check (string/find (string "incomplete history for " t) (big-audit :stdout)) (big-audit :stdout))
+        (check (string/find "budget" (big-audit :stdout)) (big-audit :stdout))
+        (def big-audit-j (json/decode ((ok (run dir "log" t "--since-state" "--json")) :stdout)))
+        (check (= "incomplete-history" (big-audit-j "status")) (string/format "%q" big-audit-j))
+        (check (= :null (big-audit-j "state_commit")) (string/format "%q" big-audit-j))
+        (check (= 0 (big-audit-j "total")) (string/format "%q" big-audit-j))
+        (check (deep= @[] (big-audit-j "commits")) (string/format "%q" big-audit-j))))))
 
 # Adds a front matter line to a work file.
 (defn add-front [file line]
@@ -1419,7 +1430,7 @@
                               @{"kind" "other" "text" "" "done" false}])
                (string/format "%q" items))
         # close counts the same open item, even one with no text
-        (check (= 0 ((run dir "phase" "task/page" "finalize" "--force") :status)))
+        (check (= 0 ((run dir "phase" "task/page" "finalize" "--force" "--reason" "testing close gate") :status)))
         (def c (run dir "close" "task/page"))
         (check (string/find "1 unchecked item(s)" (c :stderr)) (c :stderr))))))
 
@@ -1596,7 +1607,7 @@
           (def u (find |(= ($ "id") id) (j "units")))
           (check (= :null (u "phase")) "the unit's front matter was read through the link")
           (check (find |(= ($ "title") "") (j "records")) "the record's body was read through the link")
-          (check (not= 0 ((run dir "phase" id "finalize" "--force") :status)))
+          (check (not= 0 ((run dir "phase" id "finalize" "--force" "--reason" "symlink test") :status)))
           (check (not= 0 ((run dir "note" id "evidence" "more") :status)))
           (check (= "---\nphase: execute\n---\n\n# outside\n" (string (slurp outside))) "written through the link"))))))
 
@@ -1932,7 +1943,7 @@
         (def state (unit-file dir "task/stuck"))
         (os/rm state)
         (symlink "nowhere" state)
-        (each cmd [["rescope" id "--name" "moved"] ["note" id "evidence" "more"] ["phase" id "execute" "--force"]]
+        (each cmd [["rescope" id "--name" "moved"] ["note" id "evidence" "more"] ["phase" id "execute" "--force" "--reason" "symlink test"]]
           (def r (run dir ;cmd))
           (check (not= 0 (r :status)))
           (check (string/find "cannot be changed: not read: is a symlink" (r :stderr)) (r :stderr)))
@@ -3155,7 +3166,7 @@
         (check (not (os/stat (c :bfile)))))
       true)))
 
-(test "phase moves without writing a Log, explains forced override, and notes forced moves only without history"
+(test "phase --force requires --reason and records it per root kind (team, no-history)"
   (fn []
     (with-repo
       (fn [dir]
@@ -3165,14 +3176,31 @@
         (check (string/find "phase: execute\n" (slurp file)) (slurp file))
         (check (not (string/find "## Log" (slurp file))) (slurp file))
         (check (not (string/find "## Notes" (slurp file))) (slurp file))
+        # --reason without --force is refused
+        (def stray-reason (run dir "phase" id "finalize" "--reason" "not forced"))
+        (check (= 2 (stray-reason :status)) (string/format "%q" stray-reason))
+        (check (string/find "--reason is only for --force" (stray-reason :stderr)) (stray-reason :stderr))
         (spit file (string/replace "  - done\n" "" (slurp file)))
-        (check (not= 0 ((run dir "phase" id "finalize") :status)))
-        (def forced (ok (run dir "phase" id "finalize" "--force")))
-        (check (string/find "(forced — explain why in the commit message)" (forced :stdout)) (forced :stdout))
+        (def blocked (run dir "phase" id "finalize"))
+        (check (not= 0 (blocked :status)))
+        (check (string/find "--force --reason" (blocked :stderr)) (blocked :stderr))
+        # --force without --reason, or with blank --reason, is refused without changing STATE.md
+        (each bad [["phase" id "finalize" "--force"]
+                   ["phase" id "finalize" "--force" "--reason" ""]
+                   ["phase" id "finalize" "--force" "--reason" "   \n\t  "]]
+          (def r (run dir ;bad))
+          (check (= 2 (r :status)) (string/format "%q -> %q" bad r))
+          (check (string/find "--force requires --reason" (r :stderr)) (r :stderr))
+          (check (string/find "phase: execute\n" (slurp file)) "STATE.md changed on refused --force"))
+        # Team root prints the reason line to put in the commit message and stays out of STATE.md
+        (def forced (ok (run dir "phase" id "finalize" "--force" "--reason" "owner approved early wrap-up")))
+        (check (string/find "(forced — include in the commit message:)\n  Force reason: owner approved early wrap-up"
+                            (forced :stdout))
+               (forced :stdout))
         (check (not (string/find "## Notes" (slurp file))) "with git history, forced override stays out of STATE.md")
         (def again (ok (run dir "phase" id "finalize")))
         (check (string/find "already in finalize" (again :stdout)) (again :stdout))))
-    # Without git history, a forced override records itself in on-demand Notes.
+    # Without git history, a forced override records the reason in on-demand Notes (collapsed to one safe line).
     (with-repo
       (fn [dir]
         (git-in dir "config" "dev-proc.root" ".mine")
@@ -3181,10 +3209,11 @@
         (def id (new-id dir "task" "private"))
         (def file (string dir "/.mine/task/" id "-private/STATE.md"))
         (spit file (string/replace "  - done\n" "" (slurp file)))
-        (def forced (ok (run dir "phase" id "finalize" "--force")))
+        (def forced (ok (run dir "phase" id "finalize" "--force" "--reason" "shipped\nout-of-band <!-- ok")))
         (check (string/find "(forced — noted in Notes)" (forced :stdout)) (forced :stdout))
         (check (string/find "## Notes\n- " (slurp file)) (slurp file))
-        (check (string/find "phase initialize → finalize (forced)\n" (slurp file)) (slurp file))))))
+        (check (string/find "phase initialize → finalize (forced): shipped out-of-band <! -- ok\n" (slurp file))
+               (slurp file))))))
 
 (test "apply release on a parent with open children clears its Next in the same write"
   (fn []
@@ -4523,6 +4552,1329 @@
         (def lg (json/decode ((ok (run outer "log" "--root" (string nested "/.work") nu "--json")) :stdout)))
         (check (= 1 (length lg)) (string/format "expected nested repo commit, got %q" lg))
         (check (= "nested unit commit" (get-in lg [0 "subject"])))))))
+
+(test "record refuses stray positionals and backlog flags it will not store, writing nothing"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (defn dir-entries [sub]
+          (def p (string dir "/.work/" sub))
+          (if (os/stat p) (sorted (os/dir p)) @[]))
+        (def before (tabseq [sub :in ["backlog" "decisions" "learnings"]] sub (dir-entries sub)))
+        # Stray positionals (e.g. a body passed positionally or unquoted multi-word title) fail as usage errors.
+        (each args [["record" "backlog" "My title" "## Why\nbody text"]
+                    ["record" "decision" "My call" "extra"]
+                    ["record" "learning" "Word" "two" "three"]
+                    ["record" "learning" "Dash" "--read-if" "x" "--" "--bogus"]]
+          (def r (run dir ;args))
+          (check (= 2 (r :status)) (string/format "%q -> %q" args r))
+          (check (= "" (r :stdout)) (string/format "%q stdout: %q" args (r :stdout)))
+          (check (string/find "--body-file" (r :stderr)) (r :stderr)))
+        # Backlog items do not store --ref or --read-if; passing them is a usage error.
+        (each [flag val] [["--ref" "code.txt#thing"] ["--ref" ""] ["--read-if" "when touching x"] ["--read-if" ""]]
+          (def r (run dir "record" "backlog" "Candidate" flag val))
+          (check (= 2 (r :status)) (string/format "%q -> %q" [flag val] r))
+          (check (= "" (r :stdout)) (r :stdout))
+          (check (string/find flag (r :stderr)) (r :stderr)))
+        # None of the refused invocations wrote a record.
+        (each sub ["backlog" "decisions" "learnings"]
+          (check (deep= (before sub) (dir-entries sub))
+                 (string sub " changed after refused record")))
+        # Valid single-title records (and --ref/--read-if on decision/learning, -- for leading dashes) still succeed.
+        (def b (ok (run dir "record" "backlog" "Single quoted multi-word title" "--json")))
+        (def bj (json/decode (b :stdout)))
+        (check (string/has-prefix? "B-" (bj "id")))
+        (def d (ok (run dir "record" "decision" "Quoted decision" "--read-if" "x" "--ref" "code.txt#thing" "--id")))
+        (check (string/has-prefix? "D-" (string/trim (d :stdout))))
+        (def l (ok (run dir "record" "learning" "Quoted learning" "--read-if" "x" "--ref" "code.txt#thing" "--id")))
+        (check (string/has-prefix? "L-" (string/trim (l :stdout))))
+        (def dash (ok (run dir "record" "learning" "--read-if" "x" "--id" "--" "--leading-dash")))
+        (check (string/has-prefix? "L-" (string/trim (dash :stdout))))
+        # --supersedes is for decisions only; passing it to learning or backlog fails before touching disk.
+        (def bid (bj "id"))
+        (def lid (string/trim (l :stdout)))
+        (def after-valid (tabseq [sub :in ["backlog" "decisions" "learnings"]] sub (dir-entries sub)))
+        (each [kind target] [["backlog" bid] ["learning" lid] ["backlog" ""] ["learning" ""]]
+          (def r (run dir "record" kind "Replacement" "--supersedes" target))
+          (check (= 2 (r :status)) (string/format "%q -> %q" [kind target] r))
+          (check (= "" (r :stdout)) (r :stdout))
+          (check (string/find "--supersedes is for decisions only" (r :stderr)) (r :stderr)))
+        (each sub ["backlog" "decisions" "learnings"]
+          (check (deep= (after-valid sub) (dir-entries sub))
+                 (string sub " changed after refused non-decision --supersedes")))))))
+
+(test "hold parks units and backlog items, manages awaiting_since, supports held parents, and note next preserves the hold reason"
+  (fn []
+    (with-repo
+      (fn [dir]
+        # 1. Unit hold: sets awaiting, awaiting_since (local calendar day), leads Next with "Hold: " while keeping existing cursor.
+        (def u (new-id dir "task" "parked" "--execute"))
+        (def ufile (unit-file dir "task/parked"))
+        (ok (run dir "note" u "next" "Finish wiring tests"))
+        (def h1 (ok (run dir "hold" u "Need owner decision on API shape")))
+        (check (string/find "held (awaiting: owner)" (h1 :stdout)) (h1 :stdout))
+        (def j1 (status-json dir u))
+        (check (= "owner" (j1 "awaiting")) (string/format "%q" j1))
+        (def first-day (j1 "awaiting_since"))
+        (check (and (string? first-day) (= 10 (length first-day))) (string/format "%q" j1))
+        (def next1 (get (find |(= "Next" ($ "heading")) (j1 "sections")) "text"))
+        (check (= "Hold: Need owner decision on API shape\n\nFinish wiring tests" next1) (string/format "%q" next1))
+        (ok (run dir "check"))
+
+        # 2. note <unit> next preserves the leading hold reason across repeated updates.
+        (def n1 (ok (run dir "note" u "next" "Review sheet at /shelf/pass1.ask.json")))
+        (check (string/find "next updated (hold reason kept)" (n1 :stdout)) (n1 :stdout))
+        (def next2 (get (find |(= "Next" ($ "heading")) ((status-json dir u) "sections")) "text"))
+        (check (= "Hold: Need owner decision on API shape\n\nReview sheet at /shelf/pass1.ask.json" next2) (string/format "%q" next2))
+        (ok (run dir "note" u "next" "Review sheet at /shelf/pass2.ask.json"))
+        (def next3 (get (find |(= "Next" ($ "heading")) ((status-json dir u) "sections")) "text"))
+        (check (= "Hold: Need owner decision on API shape\n\nReview sheet at /shelf/pass2.ask.json" next3) (string/format "%q" next3))
+        # Repeating the hold line as line 1 does not duplicate it.
+        (ok (run dir "note" u "next" "Hold: Need owner decision on API shape\n\nUpdated detail"))
+        (def next4 (get (find |(= "Next" ($ "heading")) ((status-json dir u) "sections")) "text"))
+        (check (= "Hold: Need owner decision on API shape\n\nUpdated detail" next4) (string/format "%q" next4))
+
+        # 3. Holding an already-held unit again with a new reason keeps the original awaiting_since and cursor below line 1.
+        (spit ufile (string/replace (string "awaiting_since: " first-day) "awaiting_since: 2026-12-01" (slurp ufile)))
+        (ok (run dir "hold" u "Also need naming choice"))
+        (def j2 (status-json dir u))
+        (check (= "owner" (j2 "awaiting")))
+        (check (= "2026-12-01" (j2 "awaiting_since")) (string/format "expected preserved awaiting_since: %q" j2))
+        (def next5 (get (find |(= "Next" ($ "heading")) (j2 "sections")) "text"))
+        (check (= "Hold: Also need naming choice\n\nUpdated detail" next5) (string/format "%q" next5))
+
+        # 4. Release strips the managed Hold: line while keeping cursor text, and a later hold starts a fresh awaiting_since without stacking stale hold reasons.
+        (ok (run dir "release" u))
+        (def j-rel (status-json dir u))
+        (check (nil? (j-rel "awaiting")))
+        (check (nil? (j-rel "awaiting_since")))
+        (def next-rel (get (find |(= "Next" ($ "heading")) (j-rel "sections")) "text"))
+        (check (= "Updated detail" next-rel) (string/format "expected old Hold: line removed, cursor kept: %q" next-rel))
+        (ok (run dir "hold" u "Second hold after release"))
+        (def j3 (status-json dir u))
+        (check (= "owner" (j3 "awaiting")))
+        (check (= first-day (j3 "awaiting_since")) (string/format "expected fresh date %s, got %q" first-day j3))
+        (def next6 (get (find |(= "Next" ($ "heading")) (j3 "sections")) "text"))
+        (check (= "Hold: Second hold after release\n\nUpdated detail" next6) (string/format "%q" next6))
+
+        # Leaf held with empty Next clears back to empty on release.
+        (def empty-leaf (new-id dir "task" "empty-leaf" "--execute"))
+        (ok (run dir "hold" empty-leaf "Temporary pause"))
+        (ok (run dir "release" empty-leaf))
+        (check (= "" (get (find |(= "Next" ($ "heading")) ((status-json dir empty-leaf) "sections")) "text")))
+
+        # 5. Structural Markdown hold reasons (headings, fences, legacy "- TODO") stay prefixed, do not corrupt Evidence/Harvest, and survive note next.
+        (def md (new-id dir "task" "md-hold" "--execute"))
+        (ok (run dir "note" md "evidence" "proof stays intact"))
+        (ok (run dir "note" md "harvest" "backlog: item stays intact"))
+        (each tricky ["## Evidence" "```" "~~~" "- TODO"]
+          (ok (run dir "hold" md tricky))
+          (ok (run dir "note" md "next" "cursor below tricky reason"))
+          (def jm (status-json dir md))
+          (def secs (tabseq [s :in (jm "sections")] (s "heading") (s "text")))
+          (check (= (string "Hold: " tricky "\n\ncursor below tricky reason") (secs "Next"))
+                 (string/format "tricky %q Next: %q" tricky (secs "Next")))
+          (check (string/find "proof stays intact" (secs "Evidence"))
+                 (string/format "tricky %q corrupted Evidence: %q" tricky secs))
+          (check (string/find "item stays intact" (secs "Harvest"))
+                 (string/format "tricky %q corrupted Harvest: %q" tricky secs))
+          (ok (run dir "check")))
+
+        # 6. Non-owner hold (e.g. awaiting: ci) also preserves its reason line on note next.
+        (def ci (new-id dir "task" "ci-held" "--execute"))
+        (add-field (unit-file dir "task/ci-held") "awaiting: ci")
+        (ok (run dir "note" ci "next" "Waiting for nightly build"))
+        (ok (run dir "note" ci "next" "Check run #42"))
+        (def ci-next (get (find |(= "Next" ($ "heading")) ((status-json dir ci) "sections")) "text"))
+        (check (= "Waiting for nightly build\n\nCheck run #42" ci-next) (string/format "%q" ci-next))
+
+        # 7. Backlog hold sets needs: owner, notes reason, and NEVER writes awaiting or awaiting_since.
+        (def [bid bfile] (new-backlog dir "Decide storage format"))
+        (def hb (ok (run dir "hold" bid "Owner picks SQLite vs TOML")))
+        (check (string/find "held (needs: owner)" (hb :stdout)) (hb :stdout))
+        (def btext (string (slurp bfile)))
+        (check (string/find "needs: owner\n" btext) btext)
+        (check (not (string/find "awaiting" btext)) btext)
+        (check (string/find "- held: Owner picks SQLite vs TOML\n" btext) btext)
+        (ok (run dir "check"))
+
+        # 8. Held parent unit with open children passes check, keeps reason on note next, and clears on release.
+        (def parent (new-id dir "slice" "held-parent" "--execute"))
+        (new-id dir "task" "child-one" "--parent" parent "--execute")
+        (ok (run dir "hold" parent "Owner approves slice scope"))
+        (def jp (status-json dir parent))
+        (check (= "owner" (jp "awaiting")))
+        (check (= first-day (jp "awaiting_since")))
+        (check (= "Hold: Owner approves slice scope" (get (find |(= "Next" ($ "heading")) (jp "sections")) "text")))
+        (ok (run dir "check"))
+        (ok (run dir "note" parent "next" "Review sheet linked"))
+        (check (= "Hold: Owner approves slice scope\n\nReview sheet linked"
+                  (get (find |(= "Next" ($ "heading")) ((status-json dir parent) "sections")) "text")))
+        (ok (run dir "release" parent))
+        (def jp-rel (status-json dir parent))
+        (check (nil? (jp-rel "awaiting")))
+        (check (nil? (jp-rel "awaiting_since")))
+        (check (= "" (get (find |(= "Next" ($ "heading")) (jp-rel "sections")) "text")))
+        (ok (run dir "check"))
+
+        # 9. Refusals: missing/blank/control-only reason (exit 2), missing target (exit 4).
+        (each bad [["hold"] ["hold" u] ["hold" u "   "] ["hold" u "\x01\x02"]]
+          (def r (run dir ;bad))
+          (check (= 2 (r :status)) (string/format "%q -> %q" bad r)))
+        (check (= 4 ((run dir "hold" "U-AAAAAAAAAAAAAAAA" "why") :status)))
+        (check (= 4 ((run dir "hold" "B-AAAAAAAAAAAAAAAA" "why") :status)))))))
+
+(test "hold directive applies to units, held parents, and backlog items, supersedes across hold/release, preserves awaiting_since on re-hold, and works with trailers"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (def u (new-id dir "task" "dir-unit" "--execute"))
+        (def ufile (unit-file dir "task/dir-unit"))
+        (def parent (new-id dir "slice" "dir-parent" "--execute"))
+        (new-id dir "task" "dir-child" "--parent" parent "--execute")
+        (def [bid bfile] (new-backlog dir "Dir backlog"))
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" "initial units")
+        (def main-path (string (os/realpath dir)))
+        (def O4 "O-4444444444444444")
+        (def O5 "O-5555555555555555")
+        (channel-home [(directive-line O1 "hold" u main-path {"reason" "Initial hold reason"})
+                       (directive-line O2 "hold" u main-path {"reason" "Updated hold reason"})
+                       (directive-line O3 "hold" parent main-path {"reason" "Pause parent slice"})
+                       (directive-line O4 "hold" bid main-path {"reason" "Backlog needs owner"})
+                       # Malformed (blank/control-only) hold directive is skipped by channel parser.
+                       (directive-line O5 "hold" u main-path {"reason" "  \x01  "})]
+          (fn [channel]
+            (def env (directives-env dir channel))
+            (def list-j (json/decode ((ok (run-with env dir "directives" "--all" "--json")) :stdout)))
+            # O1 is superseded by O2; O2, O3, O4 are pending; O5 was skipped as wrong-typed.
+            (def by-id (tabseq [d :in (list-j "directives")] (d "id") d))
+            (check (= "superseded" (get-in by-id [O1 "state"])) (string/format "%q" by-id))
+            (check (= "pending" (get-in by-id [O2 "state"])) (string/format "%q" by-id))
+            (check (= "pending" (get-in by-id [O3 "state"])) (string/format "%q" by-id))
+            (check (= "pending" (get-in by-id [O4 "state"])) (string/format "%q" by-id))
+            (check (nil? (by-id O5)) "blank/control-only hold directive must be skipped")
+            # Apply O2 to unit: sets awaiting, awaiting_since, Hold: Next lead, and owner mark; trailers prints Work + Directive.
+            (ok (apply-in {:dir dir :env env} O2))
+            (def ju (status-json dir u))
+            (check (= "owner" (ju "awaiting")))
+            (def since (ju "awaiting_since"))
+            (check (and (string? since) (= 10 (length since))) (string/format "%q" ju))
+            (check (= "Hold: Updated hold reason" (get (find |(= "Next" ($ "heading")) (ju "sections")) "text")))
+            (check (string/find (string "owner (" O2 "): held: Updated hold reason") (slurp ufile)))
+            (def tr (ok (run-with env dir "trailers")))
+            (check (string/find (string "Work: " u) (tr :stdout)) (tr :stdout))
+            (check (string/find (string "Directive: " O2) (tr :stdout)) (tr :stdout))
+            (git-in dir "commit" "-q" "-m" (string "apply hold\n\nWork: " u "\nDirective: " O2))
+
+            # Re-hold u via a later directive with structural Markdown reason after backdating awaiting_since:
+            # keeps original date, stays prefixed, does not corrupt STATE.md, and matches trailers.
+            (spit ufile (string/replace (string "awaiting_since: " since) "awaiting_since: 2026-11-15" (slurp ufile)))
+            (git-in dir "add" "-A")
+            (git-in dir "commit" "-q" "-m" (string "backdate\n\nWork: " u))
+            (def O6 "O-6666666666666666")
+            (spit channel (string "\n" (directive-line O6 "hold" u main-path {"reason" "``` ## Harvest"}) "\n") :a)
+            (ok (apply-in {:dir dir :env env} O6))
+            (def ju2 (status-json dir u))
+            (check (= "2026-11-15" (ju2 "awaiting_since")) (string/format "directive re-hold lost date: %q" ju2))
+            (check (= "Hold: ``` ## Harvest" (get (find |(= "Next" ($ "heading")) (ju2 "sections")) "text")))
+            (def tr6 (ok (run-with env dir "trailers")))
+            (check (string/find (string "Directive: " O6) (tr6 :stdout)) (tr6 :stdout))
+            (git-in dir "commit" "-q" "-m" (string "apply re-hold\n\nWork: " u "\nDirective: " O6))
+
+            # Cross-supersession in the shared gate group: a pending release is superseded by a later hold,
+            # and a pending hold is superseded by a later release (cannot undo the newer order).
+            (def O7 "O-7777777777777777")
+            (def O8 "O-JJJJJJJJJJJJJJJJ")
+            (def O9 "O-KKKKKKKKKKKKKKKK")
+            (spit channel (string "\n"
+                                  (directive-line O7 "release" u main-path {"from" "owner"}) "\n"
+                                  (directive-line O8 "hold" u main-path {"reason" "Actually keep held"}) "\n") :a)
+            (def gate1 (tabseq [d :in ((json/decode ((ok (run-with env dir "directives" "--all" "--json")) :stdout)) "directives")]
+                         (d "id") d))
+            (check (= "superseded" (get-in gate1 [O7 "state"])) (string/format "release not superseded by later hold: %q" (gate1 O7)))
+            (check (string/find O8 (or (get-in gate1 [O7 "why"]) "")) (string/format "%q" (gate1 O7)))
+            (check (= "pending" (get-in gate1 [O8 "state"])) (string/format "%q" (gate1 O8)))
+            (check (not= 0 ((apply-in {:dir dir :env env} O7) :status)) "superseded release must refuse apply")
+            (spit channel (string "\n" (directive-line O9 "release" u main-path {"from" "owner"}) "\n") :a)
+            (def gate2 (tabseq [d :in ((json/decode ((ok (run-with env dir "directives" "--all" "--json")) :stdout)) "directives")]
+                         (d "id") d))
+            (check (= "superseded" (get-in gate2 [O8 "state"])) (string/format "hold not superseded by later release: %q" (gate2 O8)))
+            (check (= "pending" (get-in gate2 [O9 "state"])) (string/format "%q" (gate2 O9)))
+            (ok (apply-in {:dir dir :env env} O9))
+            (def ju-rel (status-json dir u))
+            (check (nil? (ju-rel "awaiting")))
+            (check (= "" (get (find |(= "Next" ($ "heading")) (ju-rel "sections")) "text")))
+            (git-in dir "commit" "-q" "-m" (string "apply release\n\nWork: " u "\nDirective: " O9))
+
+            # Apply O3 to parent unit with open children: check passes!
+            (ok (apply-in {:dir dir :env env} O3))
+            (def jp (status-json dir parent))
+            (check (= "owner" (jp "awaiting")))
+            (check (string? (jp "awaiting_since")))
+            (check (= "Hold: Pause parent slice" (get (find |(= "Next" ($ "heading")) (jp "sections")) "text")))
+            (ok (run-with env dir "check"))
+            (git-in dir "commit" "-q" "-m" (string "apply parent hold\n\nWork: " parent "\nDirective: " O3))
+
+            # Apply O4 to backlog item: sets needs: owner, NEVER awaiting_since, single mark line in Notes.
+            (ok (apply-in {:dir dir :env env} O4))
+            (def btext (string (slurp bfile)))
+            (check (string/find "needs: owner\n" btext) btext)
+            (check (not (string/find "awaiting" btext)) btext)
+            (check (string/find (string "owner (" O4 "): held: Backlog needs owner") btext) btext)
+            (check (not (string/find "- held: Backlog needs owner" btext)) "apply should not duplicate note on backlog")
+            (def trb (ok (run-with env dir "trailers")))
+            (check (string/find (string "Directive: " O4) (trb :stdout)) (trb :stdout))
+            (ok (run-with env dir "check"))))))))
+
+(test "bind isolates linked worktrees without changing repo git config, supports clear/rebind, and preserves rescope"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (def u1 (new-id dir "task" "alpha" "--execute"))
+        (def u2 (new-id dir "task" "beta" "--execute"))
+        (spit (string dir "/app.txt") "v1\n")
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" (string "init\n\nWork: " u1 "\nWork: " u2))
+        (def config-before (string (slurp (string dir "/.git/config"))))
+
+        # Create two linked worktrees on separate branches.
+        (def wt1 (string dir "-wt1"))
+        (def wt2 (string dir "-wt2"))
+        (git-in dir "worktree" "add" "-q" "-b" "b1" wt1)
+        (git-in dir "worktree" "add" "-q" "-b" "b2" wt2)
+        (defer (do (git-in dir "worktree" "remove" "--force" wt1)
+                   (git-in dir "worktree" "remove" "--force" wt2))
+          # Bind wt1 by label (stored as id) and wt2 by id; main stays unbound.
+          (def b1 (ok (run wt1 "bind" "task/alpha")))
+          (check (string/find (string "bound worktree to " u1 " task/alpha") (b1 :stdout)) (b1 :stdout))
+          (def b2 (ok (run wt2 "bind" u2)))
+          (check (string/find (string "bound worktree to " u2 " task/beta") (b2 :stdout)) (b2 :stdout))
+          (check (= config-before (string (slurp (string dir "/.git/config"))))
+                 "bind must not modify repo-wide .git/config")
+
+          # Each worktree sees only its own binding in bind, status, status --json, and trailers.
+          (check (string/find "no unit bound" ((ok (run dir "bind")) :stdout)))
+          (check (not (string/find "bound:" ((ok (run dir "status")) :stdout))))
+          (check (nil? ((json/decode ((ok (run dir "status" "--json")) :stdout)) "bound")))
+
+          (def st1 (ok (run wt1 "status")))
+          (check (string/find (string "bound: " u1 " task/alpha") (st1 :stdout)) (st1 :stdout))
+          (def j1 (json/decode ((ok (run wt1 "status" "--json")) :stdout)))
+          (check (deep= (merge {"id" u1 "label" "task/alpha" "root" ".work" "active" true}) (j1 "bound"))
+                 (string/format "%q" (j1 "bound")))
+
+          (def st2 (ok (run wt2 "status")))
+          (check (string/find (string "bound: " u2 " task/beta") (st2 :stdout)) (st2 :stdout))
+
+          # Code-only staged change in wt1 emits u1; in wt2 emits u2; in unbound main emits nothing.
+          (spit (string wt1 "/app.txt") "wt1\n")
+          (git-in wt1 "add" "app.txt")
+          (check (= (string "Work: " u1 "\n") ((ok (run wt1 "trailers")) :stdout)))
+          (spit (string wt2 "/app.txt") "wt2\n")
+          (git-in wt2 "add" "app.txt")
+          (check (= (string "Work: " u2 "\n") ((ok (run wt2 "trailers")) :stdout)))
+          (spit (string dir "/app.txt") "main\n")
+          (git-in dir "add" "app.txt")
+          (check (= "" ((ok (run dir "trailers")) :stdout)))
+
+          # Rescoping the bound unit keeps the binding active (stored by id, not label).
+          (ok (run wt1 "rescope" u1 "--name" "alpha-renamed"))
+          (check (string/find (string "bound: " u1 " task/alpha-renamed") ((ok (run wt1 "status")) :stdout)))
+
+          # Rebind wt1 to u2, then clear (and verify idempotent clear).
+          (def reb (ok (run wt1 "bind" u2)))
+          (check (string/find (string "replaced " u1) (reb :stdout)) (reb :stdout))
+          (check (= (string "Work: " u2 "\n") ((ok (run wt1 "trailers")) :stdout)))
+          (def clr (ok (run wt1 "bind" "--clear")))
+          (check (string/find "worktree binding cleared" (clr :stdout)) (clr :stdout))
+          (check (= "" ((ok (run wt1 "trailers")) :stdout)))
+          (check (not (string/find "bound:" ((ok (run wt1 "status")) :stdout))))
+          (check (string/find "no unit bound" ((ok (run wt1 "bind" "--clear")) :stdout)))
+          # wt2 remained bound to u2 throughout.
+          (check (= (string "Work: " u2 "\n") ((ok (run wt2 "trailers")) :stdout)))
+          (check (= config-before (string (slurp (string dir "/.git/config"))))
+                 "clear/rebind must not modify repo-wide .git/config"))))))
+
+(test "bind handles branch switches, closed/deleted bound units, staged precedence, descendants, multi-unit commits, and strict check-msg"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (def wave (new-id dir "wave" "top" "--execute"))
+        (def slice (new-id dir "slice" "mid" "--parent" wave "--execute"))
+        (def task (new-id dir "task" "leaf" "--parent" slice "--execute"))
+        (def other (new-id dir "task" "other" "--execute"))
+        (spit (string dir "/code.txt") "base\n")
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" (string "seed\n\nWork: " wave))
+
+        # 1. Staged unit files take precedence over the binding; binding adds itself only if it differs.
+        (ok (run dir "bind" task))
+        # Stage a less-specific unit (slice) while bound to task: staged unit comes first, bound unit second.
+        (ok (run dir "note" slice "evidence" "slice check"))
+        (git-in dir "add" "-A")
+        (def tr-diff (ok (run dir "trailers")))
+        (check (= (string "Work: " slice "\nWork: " task "\n") (tr-diff :stdout)) (tr-diff :stdout))
+        # Stage the bound unit itself too: no duplicate.
+        (ok (run dir "note" task "evidence" "task check"))
+        (git-in dir "add" "-A")
+        (def tr-both (ok (run dir "trailers")))
+        (check (= (string "Work: " task "\nWork: " slice "\n") (tr-both :stdout)) (tr-both :stdout))
+        (git-in dir "commit" "-q" "-m" (string "both\n\nWork: " task "\nWork: " slice))
+
+        # 2. check-msg accepts bound unit, descendants (child & grandchild), and multi-unit commits, and rejects unrelated or missing trailers.
+        (ok (run dir "bind" wave))
+        (spit (string dir "/code.txt") "v2\n")
+        (git-in dir "add" "code.txt")
+        (def msgfile (string dir "/.git/COMMIT_EDITMSG"))
+        (def strict {:env (merge (os/environ) {"DEV_PROC_STRICT" "1"})})
+        (each good [(string "bound directly\n\nWork: " wave "\n")
+                    (string "direct child\n\nWork: " slice "\n")
+                    (string "grandchild\n\nWork: " task "\n")
+                    (string "multi-unit with bound\n\nWork: " other "\nWork: " wave "\n")
+                    (string "multi-unit with descendant\n\nWork: " other "\nWork: " task "\n")]
+          (spit msgfile good)
+          (def r (ok (run-with strict dir "check-msg" msgfile)))
+          (check (= "" (r :stdout)) (string/format "unexpected warning for %q: %q" good (r :stdout))))
+        # Unrelated unit alone or no trailer at all warns normally and fails under DEV_PROC_STRICT=1.
+        (each bad ["no trailer\n"
+                   (string "wrong unit\n\nWork: " other "\n")]
+          (spit msgfile bad)
+          (def w (ok (run dir "check-msg" msgfile)))
+          (check (string/find (string "warn  no \"Work:\" trailer names bound unit " wave) (w :stdout)) (w :stdout))
+          (def e (run-with strict dir "check-msg" msgfile))
+          (check (not= 0 (e :status)) (string/format "expected strict failure for %q" bad))
+          (check (string/find (string "error no \"Work:\" trailer names bound unit " wave) (e :stdout)) (e :stdout)))
+        # Trailer hidden outside final block is still caught (D-4Y5Z5JYAHPZ3UWO2).
+        (spit msgfile (string "hidden\n\nWork: " wave "\n\nnot a trailer paragraph\n"))
+        (def hid (run-with strict dir "check-msg" msgfile))
+        (check (not= 0 (hid :status)))
+        (check (string/find "not read by git's trailer parser" (hid :stdout)) (hid :stdout))
+        (git-in dir "reset" "-q" "HEAD" "--" "code.txt")
+        (git-in dir "checkout" "-q" "--" "code.txt")
+
+        # 3. Switching branches where the bound unit does not exist reports closed/gone and never emits stale trailers.
+        (git-in dir "checkout" "-q" "-b" "feat-branch")
+        (def feat (new-id dir "task" "only-on-feat" "--execute"))
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" (string "add feat\n\nWork: " feat))
+        (ok (run dir "bind" feat))
+        (check (= (string "Work: " feat "\n") ((ok (run dir "trailers")) :stdout)))
+        (git-in dir "checkout" "-q" "-")
+        (def st-gone (ok (run dir "status")))
+        (check (string/find (string "bound: " feat " (closed or gone") (st-gone :stdout)) (st-gone :stdout))
+        (def j-gone (json/decode ((ok (run dir "status" "--json")) :stdout)))
+        (check (deep= (merge {"id" feat "active" false "status" "closed or gone"}) (j-gone "bound"))
+               (string/format "%q" (j-gone "bound")))
+        (spit (string dir "/code.txt") "on-main\n")
+        (git-in dir "add" "code.txt")
+        (def tr-gone (ok (run dir "trailers")))
+        (check (= "" (tr-gone :stdout)) (string "stale binding leaked trailer: " (tr-gone :stdout)))
+        (check (string/find "closed or gone" (tr-gone :stderr)) (tr-gone :stderr))
+        (spit msgfile (string "work on other\n\nWork: " other "\n"))
+        (def cm-gone (ok (run-with strict dir "check-msg" msgfile)))
+        (check (string/find "closed or gone" (cm-gone :stdout)) (cm-gone :stdout))
+        (git-in dir "reset" "-q" "HEAD" "--" "code.txt")
+        (git-in dir "checkout" "-q" "--" "code.txt")
+        # Switching back restores the active binding.
+        (git-in dir "checkout" "-q" "feat-branch")
+        (check (string/find (string "bound: " feat " task/only-on-feat") ((ok (run dir "status")) :stdout)))
+
+        # 4. Closing the bound unit: closing commit passes cleanly; after commit, status/trailers flag closed or gone.
+        (ok (run dir "phase" feat "finalize"))
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" (string "finalize feat\n\nWork: " feat))
+        (ok (run dir "close" feat))
+        (git-in dir "add" "-A")
+        (def tr-close (ok (run dir "trailers")))
+        (check (= (string "Work: " feat "\n") (tr-close :stdout)) (tr-close :stdout))
+        (check (not (string/find "closed or gone" (tr-close :stderr))) (tr-close :stderr))
+        (spit msgfile (string "close feat\n\nWork: " feat "\n"))
+        (def cm-close (ok (run-with strict dir "check-msg" msgfile)))
+        (check (= "" (cm-close :stdout)) (cm-close :stdout))
+        (git-in dir "commit" "-q" "-m" (string "close feat\n\nWork: " feat))
+        # Now closed in HEAD: status reports closed or gone, trailers does not emit feat.
+        (check (string/find (string "bound: " feat " (closed or gone") ((ok (run dir "status")) :stdout)))
+        (def tr-after (ok (run dir "trailers")))
+        (check (= "" (tr-after :stdout)) (tr-after :stdout))
+        (check (string/find "closed or gone" (tr-after :stderr)) (tr-after :stderr))
+
+        # 5. Manually deleted bound unit on disk also shows closed or gone and is not emitted.
+        (ok (run dir "bind" other))
+        (sh/rm (string dir "/.work/task/" other "-other"))
+        (check (string/find (string "bound: " other " (closed or gone") ((ok (run dir "status")) :stdout)))
+        (check (= "" ((ok (run dir "trailers")) :stdout)))))))
+
+(test "bind refuses out-of-band roots, closed units, bad arguments, and non-git directories (D-6RKLCVKL6N2QK75E)"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (def team-u (new-id dir "task" "team-one" "--execute"))
+        (def [bid _] (new-backlog dir "Not a unit"))
+        # Closed / nonexistent unit exits 4; malformed / backlog / bad flags exit 2.
+        (check (= 4 ((run dir "bind" "U-AAAAAAAAAAAAAAAA") :status)))
+        (check (= 4 ((run dir "bind" "task/does-not-exist") :status)))
+        (each bad [["bind" bid] ["bind" "not-a-unit"] ["bind" team-u "extra"] ["bind" "--clear" team-u]]
+          (def r (run dir ;bad))
+          (check (= 2 (r :status)) (string/format "%q -> %q" bad r)))
+
+        # Out-of-band root via dev-proc.root is refused; private ids never leak into trailers.
+        (def oob (tmp-dir))
+        (defer (sh/rm oob)
+          (def priv-root (string oob "/.mine"))
+          (git-in dir "config" "dev-proc.root" priv-root)
+          (ok (run dir "init"))
+          (def priv-u (string/trim ((ok (run dir "new" "task" "secret" "--owner" "BR" "--criterion" "done" "--execute" "--id")) :stdout)))
+          (def r1 (run dir "bind" priv-u))
+          (check (= 2 (r1 :status)) (string/format "%q" r1))
+          (check (string/find "out-of-band" (r1 :stderr)) (r1 :stderr))
+          # Also refused via explicit --root outside the repo.
+          (def r2 (run dir "bind" priv-u "--root" priv-root))
+          (check (= 2 (r2 :status)) (string/format "%q" r2))
+          # Even if someone hand-writes a private id into dev-proc-bind, trailers never emits it and status marks it gone.
+          (spit (string dir "/.git/dev-proc-bind") (string priv-u "\n"))
+          (def tr (ok (run dir "trailers")))
+          (check (= "" (tr :stdout)) (string "private id leaked: " (tr :stdout)))
+          (check (string/find "closed or gone" ((ok (run dir "status")) :stdout)))
+          # Git-ignored root inside the repo is also refused.
+          (spit (string dir "/.git/info/exclude") ".private/\n")
+          (ok (run dir "init" "--root" (string dir "/.private")))
+          (def ign-u (string/trim ((ok (run dir "new" "task" "ign" "--owner" "BR" "--criterion" "done" "--execute" "--id" "--root" (string dir "/.private"))) :stdout)))
+          (def r3 (run dir "bind" ign-u "--root" (string dir "/.private")))
+          (check (= 2 (r3 :status)) (string/format "%q" r3))
+          (check (string/find "out-of-band" (r3 :stderr)) (r3 :stderr)))
+
+        # Outside a git repo: bind refuses (needs a git repository).
+        (def loose (tmp-dir))
+        (defer (sh/rm loose)
+          (ok (run loose "init"))
+          (def lu (string/trim ((ok (run loose "new" "task" "loose" "--owner" "BR" "--criterion" "done" "--execute" "--id")) :stdout)))
+          (def rl (run loose "bind" lu))
+          (check (= 2 (rl :status)) (string/format "%q" rl))
+          (check (string/find "needs a git repository" (rl :stderr)) (rl :stderr)))))))
+
+(test "bind blocks symlink-aliased dev-proc.root, validates malformed/deleted STATE.md, resolves staged deleted descendants, and handles multi-root/incomplete scans"
+  (fn []
+    (with-repo
+      (fn [dir]
+        # 1. Symlinked parent alias for an in-repo non-ignored dev-proc.root stays out-of-band (High regression).
+        (def sub (string dir "/sub"))
+        (os/mkdir sub)
+        (ok (run dir "init" "sub"))
+        (def sub-u (string/trim ((ok (run dir "new" "task" "priv-in-sub" "--owner" "BR" "--criterion" "done" "--execute" "--id" "--root" (string sub "/.work"))) :stdout)))
+        (def alias-parent (tmp-dir))
+        (defer (sh/rm alias-parent)
+          (def alias-repo (string alias-parent "/repo-link"))
+          (os/symlink dir alias-repo)
+          (git-in dir "config" "dev-proc.root" (string alias-repo "/sub/.work"))
+          # Even with explicit --root sub/.work, bind must refuse it as out-of-band, and trailers must never emit it.
+          (def r-alias (run dir "bind" sub-u "--root" (string sub "/.work")))
+          (check (= 2 (r-alias :status)) (string/format "symlink-aliased oob bind succeeded: %q" r-alias))
+          (check (string/find "out-of-band" (r-alias :stderr)) (r-alias :stderr))
+          (spit (string dir "/.git/dev-proc-bind") (string sub-u "\n"))
+          (check (= "" ((ok (run dir "trailers")) :stdout)) "symlink-aliased oob leaked into trailers")
+          (check (string/find "closed or gone" ((ok (run dir "status")) :stdout)))
+          (git-in dir "config" "--unset" "dev-proc.root")
+          (ok (run dir "bind" "--clear")))
+
+        # 2. Malformed unit dir and missing STATE.md (with leftover DESIGN.md) are never active (Medium regression).
+        (def wave (new-id dir "wave" "top" "--execute"))
+        (def slice (new-id dir "slice" "mid" "--parent" wave "--execute"))
+        (def task (new-id dir "task" "leaf" "--parent" slice "--execute"))
+        (def extra (new-id dir "task" "with-design" "--with" "design" "--execute"))
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" (string "seed tree\n\nWork: " wave))
+
+        (ok (run dir "bind" extra))
+        # Malformed dir task/bad and bare-id dir task/U-AAAAAAAAAAAAAAAA (missing -<name>) refuse bind and never resolve active.
+        (each bad-dir ["bad" "U-AAAAAAAAAAAAAAAA"]
+          (os/mkdir (string dir "/.work/task/" bad-dir))
+          (spit (string dir "/.work/task/" bad-dir "/STATE.md") "---\nphase: execute\nowner: [BR]\ncreated: 2026-12-21\nsuccess_criteria: [done]\n---\n# task/bad\n")
+          (def r-bad (run dir "bind" (string "task/" bad-dir)))
+          (check (= 2 (r-bad :status)) (string/format "malformed dir %s bound: %q" bad-dir r-bad))
+          (check (string/find (string "bound: " extra) ((ok (run dir "bind")) :stdout)) "previous binding must stay intact")
+          (sh/rm (string dir "/.work/task/" bad-dir)))
+        # Even if a bare-id dir exists alongside a hand-written binding, resolve-binding never treats it as active.
+        (os/mkdir (string dir "/.work/task/U-AAAAAAAAAAAAAAAA"))
+        (spit (string dir "/.work/task/U-AAAAAAAAAAAAAAAA/STATE.md") "---\nphase: execute\nowner: [BR]\ncreated: 2026-12-21\nsuccess_criteria: [done]\n---\n# task/bad\n")
+        (spit (string dir "/.git/dev-proc-bind") "U-AAAAAAAAAAAAAAAA\n")
+        (check (string/find "closed or gone" ((ok (run dir "status")) :stdout)))
+        (check (= "" ((ok (run dir "trailers")) :stdout)))
+        (sh/rm (string dir "/.work/task/U-AAAAAAAAAAAAAAAA"))
+        (ok (run dir "bind" extra))
+
+        # Symlinked (unreadable) STATE.md on the bound unit reports status unknown, not closed or gone.
+        (def extra-state (string dir "/.work/task/" extra "-with-design/STATE.md"))
+        (def saved-state (string dir "/saved-extra-state.md"))
+        (os/rename extra-state saved-state)
+        (os/symlink saved-state extra-state)
+        (def st-sym (ok (run dir "status")))
+        (check (string/find (string "bound: " extra " (status unknown:") (st-sym :stdout)) (st-sym :stdout))
+        (check (not (string/find "closed or gone" (st-sym :stdout))) (st-sym :stdout))
+        (os/rm extra-state)
+        (os/rename saved-state extra-state)
+
+        # Deleting STATE.md while leaving DESIGN.md makes the binding closed/gone immediately.
+        (os/rm extra-state)
+        (check (string/find (string "bound: " extra " (closed or gone") ((ok (run dir "status")) :stdout)))
+        (check (= "" ((ok (run dir "trailers")) :stdout)) "leftover DESIGN.md must not keep binding active")
+        (git-in dir "checkout" "-q" "--" ".work")
+
+        # 3. Staged deleted descendants of a bound parent pass check-msg under DEV_PROC_STRICT=1 (single & multi-level).
+        (ok (run dir "bind" wave))
+        (ok (run dir "phase" task "finalize"))
+        (ok (run dir "phase" slice "finalize" "--force" "--reason" "test multi-level close"))
+        (git-in dir "add" "-A")
+        (git-in dir "commit" "-q" "-m" (string "prep finalize\n\nWork: " task "\nWork: " slice))
+        # Close leaf task first and stage deletion: check-msg naming only task must pass strict mode!
+        (ok (run dir "close" task))
+        (git-in dir "add" "-A")
+        (def msgfile (string dir "/.git/COMMIT_EDITMSG"))
+        (def strict {:env (merge (os/environ) {"DEV_PROC_STRICT" "1"})})
+        (spit msgfile (string "close leaf\n\nWork: " task "\n"))
+        (def cm-leaf (ok (run-with strict dir "check-msg" msgfile)))
+        (check (= "" (cm-leaf :stdout)) (cm-leaf :stdout))
+        # Also close parent slice in the same commit (multi-level close): task -> slice -> wave via HEAD!
+        (ok (run dir "close" slice))
+        (git-in dir "add" "-A")
+        (def cm-multi (ok (run-with strict dir "check-msg" msgfile)))
+        (check (= "" (cm-multi :stdout)) (cm-multi :stdout))
+        (git-in dir "commit" "-q" "-m" (string "close both\n\nWork: " task "\nWork: " slice))
+
+        # 4. Multi-root status resolves binding in root B without reloading root A, and incomplete scans report unknown (not closed/gone).
+        (ok (run dir "bind" sub-u "--root" (string sub "/.work")))
+        (def st-cross (ok (run dir "status")))
+        (check (string/find (string "bound: " sub-u " task/priv-in-sub (in sub/.work)") (st-cross :stdout)) (st-cross :stdout))
+        (def j-cross (json/decode ((ok (run dir "status" "--json")) :stdout)))
+        (check (deep= (merge {"id" sub-u "label" "task/priv-in-sub" "root" "sub/.work" "active" true}) (j-cross "bound"))
+               (string/format "%q" (j-cross "bound")))
+        # Make sub/.work/task a symlink so scanning sub/.work is incomplete: status must report unknown, not closed/gone!
+        (def saved-task (string dir "/sub-task-backup"))
+        (os/rename (string sub "/.work/task") saved-task)
+        (os/symlink saved-task (string sub "/.work/task"))
+        (defer (do (os/rm (string sub "/.work/task")) (os/rename saved-task (string sub "/.work/task")))
+          (def st-unk (ok (run dir "status")))
+          (check (string/find (string "bound: " sub-u " (status unknown:") (st-unk :stdout)) (st-unk :stdout))
+          (check (not (string/find "closed or gone" (st-unk :stdout))) (st-unk :stdout))
+          (def j-unk (json/decode ((ok (run dir "status" "--json")) :stdout)))
+          (check (= "unknown" (get-in j-unk ["bound" "status"])) (string/format "%q" (j-unk "bound")))
+          (check (= :null (get-in j-unk ["bound" "active"] :missing)) (string/format "%q" (j-unk "bound")))
+          (def tr-unk (ok (run dir "trailers")))
+          (check (= "" (tr-unk :stdout)) (tr-unk :stdout))
+          (check (string/find "could not scan all team work dirs" (tr-unk :stderr)) (tr-unk :stderr)))))))
+
+(test "phase finalize warns on empty or template Evidence on delivery, silent with real Evidence or --scrap"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (def id (string/trim ((ok (run dir "new" "task" "ev-check" "--owner" "BR" "--criterion" "tests pass" "--execute" "--id")) :stdout)))
+        (def st-path (string dir "/.work/task/" id "-ev-check/STATE.md"))
+
+        # 1. Default template (HTML comment only) warns on delivery finalize, still exits 0.
+        (def w1 (ok (run dir "phase" id "finalize")))
+        (check (string/find "## Evidence is empty or still template text" (w1 :stderr)) (w1 :stderr))
+        (check (string/find "--scrap" (w1 :stderr)) (w1 :stderr))
+
+        # 2. Already in finalize is a no-op and emits no warning.
+        (def again (ok (run dir "phase" id "finalize")))
+        (check (= "" (again :stderr)) (again :stderr))
+
+        # 3. Blank ## Evidence (comment deleted) warns on delivery finalize.
+        (ok (run dir "phase" id "execute"))
+        (spit st-path (string/replace "<!-- Proof against success_criteria: test runs, commits, measurements. -->" "" (string (slurp st-path))))
+        (def w2 (ok (run dir "phase" id "finalize")))
+        (check (string/find "## Evidence is empty or still template text" (w2 :stderr)) (w2 :stderr))
+
+        # 4. Placeholder lines (- TODO, TODO: ..., -) warn on delivery finalize.
+        (ok (run dir "phase" id "execute"))
+        (spit st-path (string/replace "## Evidence\n" "## Evidence\n- TODO\nTODO: fill in later\n-\n" (string (slurp st-path))))
+        (def w3 (ok (run dir "phase" id "finalize")))
+        (check (string/find "## Evidence is empty or still template text" (w3 :stderr)) (w3 :stderr))
+
+        # 4b. Multiline HTML comment containing a `## ` heading inside ## Evidence still counts as empty.
+        (ok (run dir "phase" id "execute"))
+        (def before-comment (string (slurp st-path)))
+        (spit st-path (string/replace "## Evidence\n- TODO\nTODO: fill in later\n-\n"
+                                      "## Evidence\n<!--\n## Example\n- fake evidence inside comment\n-->\n"
+                                      before-comment))
+        (def w4 (ok (run dir "phase" id "finalize")))
+        (check (string/find "## Evidence is empty or still template text" (w4 :stderr)) (w4 :stderr))
+        (spit st-path before-comment)
+
+        # 5. --scrap suppresses the empty-Evidence warning on finalize.
+        (ok (run dir "phase" id "execute"))
+        (def sc (ok (run dir "phase" id "finalize" "--scrap")))
+        (check (= "" (sc :stderr)) (sc :stderr))
+
+        # 6. --scrap is refused for non-finalize phases (exit 2).
+        (each bad-to ["initialize" "execute"]
+          (def bad (run dir "phase" id bad-to "--scrap"))
+          (check (= 2 (bad :status)) (string/format "%q" bad))
+          (check (string/find "--scrap is only for phase finalize" (bad :stderr)) (bad :stderr)))
+
+        # 7. Forced finalize without --scrap still warns; with --scrap it stays quiet.
+        (def u2 (string/trim ((ok (run dir "new" "task" "ev-forced" "--id")) :stdout)))
+        (def wf (ok (run dir "phase" u2 "finalize" "--force" "--reason" "early delivery")))
+        (check (string/find "## Evidence is empty or still template text" (wf :stderr)) (wf :stderr))
+        (ok (run dir "phase" u2 "initialize"))
+        (def wfs (ok (run dir "phase" u2 "finalize" "--force" "--reason" "duplicate unit" "--scrap")))
+        (check (= "" (wfs :stderr)) (wfs :stderr))
+
+        # 8. Real Evidence (including lines mentioning TODO as normal prose) produces no warning.
+        (ok (run dir "phase" id "execute"))
+        (ok (run dir "note" id "evidence" "Fixed TODO parser handling; 42/42 tests pass"))
+        (def clean-fin (ok (run dir "phase" id "finalize")))
+        (check (= "" (clean-fin :stderr)) (clean-fin :stderr))))))
+
+(defn- git-out [dir & args]
+  (def p (os/spawn ["git" "-C" dir ;args] :p {:out :pipe :err :pipe}))
+  (def [o e] (ev/gather (ev/read (p :out) :all) (ev/read (p :err) :all)))
+  (check (= 0 (os/proc-wait p)) (string "git " (string/join args " ") " failed: " e))
+  (string/trim (string (or o ""))))
+
+(defn- git-dated [dir ts & args]
+  (def env (merge (table/clone (os/environ))
+                  {"GIT_AUTHOR_DATE" ts "GIT_COMMITTER_DATE" ts}))
+  (def p (os/spawn ["git" "-C" dir ;args] :pe (merge env {:out :pipe :err :pipe})))
+  (def [_ e] (ev/gather (ev/read (p :out) :all) (ev/read (p :err) :all)))
+  (check (= 0 (os/proc-wait p)) (string "git " (string/join args " ") " failed: " e)))
+
+(test "log --since-state audits Work: commits since STATE.md last changed across rescopes and merges"
+  (fn []
+    (with-repo
+      (fn [dir]
+        (def u (string/trim ((ok (run dir "new" "task" "alpha" "--owner" "BR" "--criterion" "works" "--with" "design" "--execute" "--id")) :stdout)))
+        (def other (string/trim ((ok (run dir "new" "task" "beta" "--owner" "BR" "--criterion" "other" "--execute" "--id")) :stdout)))
+        (git-in dir "add" ".work")
+        (git-dated dir "2026-11-01T10:00:00Z" "commit" "-q" "-m" (string "open units\n\nWork: " u "\nWork: " other))
+        (def c1 (git-out dir "rev-parse" "HEAD"))
+
+        # Immediately after STATE.md commit: 0 lag.
+        (def j0 (json/decode ((ok (run dir "log" "task/alpha" "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j0 "status")) (string/format "%q" j0))
+        (check (= u (j0 "unit")))
+        (check (= c1 (get-in j0 ["state_commit" "sha"])) (string/format "%q" j0))
+        (check (= 0 (j0 "total")))
+        (check (deep= @[] (j0 "commits")))
+        (def h0 (ok (run dir "log" u "--since-state")))
+        (check (string/find (string "no Work: commits for " u " since STATE.md last changed in") (h0 :stdout)) (h0 :stdout))
+
+        # Add Work: commits (code-only, DESIGN.md only, unrelated unit, prose-only mention, multi-unit).
+        (spit (string dir "/a.txt") "1\n")
+        (git-in dir "add" "a.txt")
+        (git-dated dir "2026-11-02T10:00:00Z" "commit" "-q" "-m" (string "code step 1\n\nWork: " u))
+        (spit (string dir "/.work/task/" u "-alpha/DESIGN.md") "# design updated\n")
+        (git-in dir "add" ".work")
+        (git-dated dir "2026-11-03T10:00:00Z" "commit" "-q" "-m" (string "update design only\n\nWork: " u))
+        (spit (string dir "/b.txt") "other\n")
+        (git-in dir "add" "b.txt")
+        (git-dated dir "2026-11-04T10:00:00Z" "commit" "-q" "-m" (string "other unit commit\n\nWork: " other))
+        (spit (string dir "/c.txt") "prose\n")
+        (git-in dir "add" "c.txt")
+        (git-dated dir "2026-11-05T10:00:00Z" "commit" "-q" "-m" (string "mentions " u " in prose only"))
+        (spit (string dir "/d.txt") "multi\n")
+        (git-in dir "add" "d.txt")
+        (git-dated dir "2026-11-06T10:00:00Z" "commit" "-q" "-m" (string "multi-unit step\n\nWork: " other "\nWork: " u))
+
+        (def j3 (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j3 "status")))
+        (check (= 3 (j3 "total")) (string/format "%q" j3))
+        (check (deep= @["multi-unit step" "update design only" "code step 1"] (map |($ "subject") (j3 "commits")))
+               (string/format "%q" (j3 "commits")))
+        (check (deep= @["2026-11-06" "2026-11-03" "2026-11-02"] (map |($ "date") (j3 "commits")))
+               (string/format "%q" (j3 "commits")))
+        # --limit keeps total accurate and slices commits
+        (def jlim (json/decode ((ok (run dir "log" u "--since-state" "--limit" "2" "--json")) :stdout)))
+        (check (= 3 (jlim "total")))
+        (check (deep= @["multi-unit step" "update design only"] (map |($ "subject") (jlim "commits"))))
+        (def hlim (ok (run dir "log" u "--since-state" "--limit" "2")))
+        (check (string/find "3 Work: commit(s) for " (hlim :stdout)) (hlim :stdout))
+        (check (string/find "(showing 2):" (hlim :stdout)) (hlim :stdout))
+        (check (string/find "2026-11-06  multi-unit step" (hlim :stdout)) (hlim :stdout))
+        (check (not (string/find "code step 1" (hlim :stdout))) (hlim :stdout))
+
+        # Rescope updates STATE.md path and resets lag to 0.
+        (ok (run dir "rescope" u "--type" "slice" "--name" "alpha-big"))
+        (git-in dir "add" "-A" ".work")
+        (git-dated dir "2026-11-07T10:00:00Z" "commit" "-q" "-m" (string "rescope alpha\n\nWork: " u))
+        (def c-rescope (git-out dir "rev-parse" "HEAD"))
+        (def j-after-rescope (json/decode ((ok (run dir "log" "slice/alpha-big" "--since-state" "--json")) :stdout)))
+        (check (= 0 (j-after-rescope "total")) (string/format "%q" j-after-rescope))
+        (check (= c-rescope (get-in j-after-rescope ["state_commit" "sha"])))
+
+        # Side branch with a Work: commit merged after a STATE.md update on main is still reported
+        # because the STATE.md commit predated the side branch's commit.
+        (git-in dir "checkout" "-q" "-b" "side")
+        (spit (string dir "/side.txt") "side work\n")
+        (git-in dir "add" "side.txt")
+        (git-dated dir "2026-11-08T10:00:00Z" "commit" "-q" "-m" (string "side branch work\n\nWork: " u))
+        (git-in dir "checkout" "-q" "-")
+        (ok (run dir "note" u "evidence" "main proof"))
+        (git-in dir "add" ".work")
+        (git-dated dir "2026-11-09T10:00:00Z" "commit" "-q" "-m" (string "record main evidence\n\nWork: " u))
+        (def c-main-ev (git-out dir "rev-parse" "HEAD"))
+        (git-dated dir "2026-11-10T10:00:00Z" "merge" "-q" "--no-ff" "side" "-m" "merge side")
+        (def j-merge (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j-merge "status")))
+        (check (= c-main-ev (get-in j-merge ["state_commit" "sha"])) (string/format "%q" j-merge))
+        (check (= 1 (j-merge "total")) (string/format "%q" j-merge))
+        (check (deep= @["side branch work"] (map |($ "subject") (j-merge "commits"))))
+
+        # Editing STATE.md after the merge absorbs the merged branch and resets lag to 0.
+        (ok (run dir "note" u "evidence" "side proof included"))
+        (git-in dir "add" ".work")
+        (git-dated dir "2026-11-11T10:00:00Z" "commit" "-q" "-m" (string "update state after merge\n\nWork: " u))
+        (def j-reset (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= 0 (j-reset "total")) (string/format "%q" j-reset))
+
+        # Two-sided STATE.md merge (both branches touch different sections, merged cleanly):
+        # the merge commit itself differs from both parents and becomes the new state_commit.
+        (git-in dir "checkout" "-q" "-b" "state-branch")
+        (ok (run dir "note" u "next" "from branch"))
+        (git-in dir "add" ".work")
+        (git-dated dir "2026-11-12T10:00:00Z" "commit" "-q" "-m" (string "branch next\n\nWork: " u))
+        (git-in dir "checkout" "-q" "-")
+        (ok (run dir "note" u "evidence" "more proof on main"))
+        (git-in dir "add" ".work")
+        (git-dated dir "2026-11-13T10:00:00Z" "commit" "-q" "-m" (string "main evidence\n\nWork: " u))
+        (git-dated dir "2026-11-14T10:00:00Z" "merge" "-q" "--no-ff" "state-branch" "-m" "merge two-sided state")
+        (def c-both (git-out dir "rev-parse" "HEAD"))
+        (def j-both (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= c-both (get-in j-both ["state_commit" "sha"])) (string/format "%q" j-both))
+        (check (= 0 (j-both "total")) (string/format "%q" j-both))
+
+        # Closed unit by id works too.
+        (ok (run dir "phase" u "finalize"))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "finalize\n\nWork: " u))
+        (ok (run dir "close" u))
+        (git-in dir "add" "-A" ".work")
+        (git-in dir "commit" "-q" "-m" (string "close\n\nWork: " u))
+        (def j-closed (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j-closed "status")))
+        (check (= 0 (j-closed "total")))
+        (spit (string dir "/followup.txt") "late\n")
+        (git-in dir "add" "followup.txt")
+        (git-in dir "commit" "-q" "-m" (string "post-close tweak\n\nWork: " u))
+        (def j-post (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= 1 (j-post "total")))
+        (check (deep= @["post-close tweak"] (map |($ "subject") (j-post "commits"))))
+
+        # --since and --since-state together is a usage error (exit 2), and completion suggests --since-state.
+        (def conflict (run dir "log" u "--since" "2026-11-01" "--since-state"))
+        (check (= 2 (conflict :status)) (string/format "%q" conflict))
+        (check (index-of "--since-state" (values-of dir "log" "--")))
+
+        # Inherited GIT_LITERAL_PATHSPECS=1 must not break --since-state or return false no-history.
+        (def lit-opts {:env (merge (table/clone (os/environ)) {"GIT_LITERAL_PATHSPECS" "1"})})
+        (def j-lit (json/decode ((ok (run-with lit-opts dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j-lit "status")) (string/format "%q" j-lit))
+        (check (= 1 (j-lit "total")) (string/format "%q" j-lit))
+
+        # Discarded branch STATE.md (`-s ours` merge) must NOT reset the frontier or hide branch Work: commits.
+        (def ours-u (string/trim ((ok (run dir "new" "task" "ours-case" "--owner" "BR" "--criterion" "ok" "--execute" "--id")) :stdout)))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "open ours-case\n\nWork: " ours-u))
+        (def c-ours-base (git-out dir "rev-parse" "HEAD"))
+        (git-in dir "checkout" "-q" "-b" "discarded-state")
+        (spit (string dir "/ours-code.txt") "work\n")
+        (git-in dir "add" "ours-code.txt")
+        (git-in dir "commit" "-q" "-m" (string "branch code before state\n\nWork: " ours-u))
+        (ok (run dir "note" ours-u "evidence" "discarded branch state"))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "branch state edit\n\nWork: " ours-u))
+        (git-in dir "checkout" "-q" "-")
+        (git-in dir "merge" "-q" "-s" "ours" "discarded-state" "-m" "merge discarded-state ours")
+        (def j-ours (json/decode ((ok (run dir "log" ours-u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j-ours "status")) (string/format "%q" j-ours))
+        (check (= c-ours-base (get-in j-ours ["state_commit" "sha"])) (string/format "%q" j-ours))
+        (check (= 2 (j-ours "total")) (string/format "%q" j-ours))
+        (check (some |(= ($ "subject") "branch code before state") (j-ours "commits")) (string/format "%q" j-ours))
+
+        # Unit created and closed on a merged side branch is still found (and creation discarded by -s ours is no-history).
+        (git-in dir "checkout" "-q" "-b" "closed-on-br")
+        (def cb-u (string/trim ((ok (run dir "new" "task" "branch-closed" "--owner" "BR" "--criterion" "ok" "--execute" "--id")) :stdout)))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "open branch-closed\n\nWork: " cb-u))
+        (ok (run dir "note" cb-u "evidence" "done on branch"))
+        (ok (run dir "phase" cb-u "finalize"))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "finalize branch-closed\n\nWork: " cb-u))
+        (ok (run dir "close" cb-u))
+        (git-in dir "add" "-A" ".work")
+        (git-in dir "commit" "-q" "-m" (string "close branch-closed\n\nWork: " cb-u))
+        (def c-cb-close (git-out dir "rev-parse" "HEAD"))
+        (git-in dir "checkout" "-q" "-")
+        (git-in dir "merge" "-q" "--no-ff" "closed-on-br" "-m" "merge branch-closed")
+        (def j-cb (json/decode ((ok (run dir "log" cb-u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (j-cb "status")) (string/format "%q" j-cb))
+        (check (= c-cb-close (get-in j-cb ["state_commit" "sha"])) (string/format "%q" j-cb))
+        (check (= 0 (j-cb "total")) (string/format "%q" j-cb))
+
+        (git-in dir "checkout" "-q" "-b" "dropped-new")
+        (def drop-u (string/trim ((ok (run dir "new" "task" "dropped-u" "--owner" "BR" "--criterion" "ok" "--execute" "--id")) :stdout)))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "open dropped-u\n\nWork: " drop-u))
+        (git-in dir "checkout" "-q" "-")
+        (git-in dir "merge" "-q" "-s" "ours" "dropped-new" "-m" "discard dropped-new")
+        (def j-drop (json/decode ((ok (run dir "log" drop-u "--since-state" "--json")) :stdout)))
+        (check (= "no-history" (j-drop "status")) (string/format "%q" j-drop))))))
+
+(test "log --since-state distinguishes no-history and incomplete-history (no-git, unborn, uncommitted, shallow, grafted)"
+  (fn []
+    # 1. Outside a git repo -> no-history (exit 0)
+    (def loose (tmp-dir))
+    (defer (sh/rm loose)
+      (ok (run loose "init"))
+      (def u (string/trim ((ok (run loose "new" "task" "loose" "--id")) :stdout)))
+      (def h (ok (run loose "log" u "--since-state")))
+      (check (string/find (string "no history for " u) (h :stdout)) (h :stdout))
+      (def j (json/decode ((ok (run loose "log" u "--since-state" "--json")) :stdout)))
+      (check (= "no-history" (j "status")) (string/format "%q" j))
+      (check (= :null (j "state_commit"))))
+
+    # 2. Unborn HEAD (git init, 0 commits) -> no-history (exit 0)
+    (def unborn (tmp-dir))
+    (defer (sh/rm unborn)
+      (git-in unborn "init" "-q")
+      (ok (run unborn "init"))
+      (def u (string/trim ((ok (run unborn "new" "task" "unborn" "--id")) :stdout)))
+      (def j (json/decode ((ok (run unborn "log" u "--since-state" "--json")) :stdout)))
+      (check (= "no-history" (j "status")) (string/format "%q" j))
+      (check (string/find "no commits yet" (j "reason")) (string/format "%q" j)))
+
+    # 3. Git-ignored work dir -> no-history (exit 0)
+    (def ign (tmp-dir))
+    (defer (sh/rm ign)
+      (git-in ign "init" "-q")
+      (git-in ign "config" "user.name" "Test")
+      (git-in ign "config" "user.email" "test@example.com")
+      (spit (string ign "/.gitignore") ".work/\n")
+      (git-in ign "add" ".gitignore")
+      (git-in ign "commit" "-q" "-m" "ignore work")
+      (ok (run ign "init"))
+      (def u (string/trim ((ok (run ign "new" "task" "ignored" "--id")) :stdout)))
+      (def j (json/decode ((ok (run ign "log" u "--since-state" "--json")) :stdout)))
+      (check (= "no-history" (j "status")) (string/format "%q" j)))
+
+    # 4. Complete repo, uncommitted unit -> no-history (exit 0); refused repo -> nonzero
+    (with-repo
+      (fn [dir]
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" "baseline")
+        (def u (string/trim ((ok (run dir "new" "task" "uncommitted" "--id")) :stdout)))
+        (def j (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "no-history" (j "status")) (string/format "%q" j))
+        (check (string/find "has not been committed" (j "reason")) (string/format "%q" j))))
+
+    (def broken (tmp-dir))
+    (defer (sh/rm broken)
+      (spit (string broken "/.git") "gitdir: /nonexistent-dev-proc-audit-gitdir\n")
+      (ok (run broken "init" "--root" (string broken "/.work")))
+      (def u (string/trim ((ok (run broken "new" "task" "refused" "--root" (string broken "/.work") "--id")) :stdout)))
+      (def r (run broken "log" u "--since-state" "--root" (string broken "/.work")))
+      (check (not= 0 (r :status)) (string/format "%q" r)))
+
+    # 5. Shallow clone cases
+    (def box (tmp-dir))
+    (defer (sh/rm box)
+      (def origin (string box "/origin"))
+      (os/mkdir origin)
+      (git-in origin "init" "-q")
+      (git-in origin "config" "user.name" "Test")
+      (git-in origin "config" "user.email" "test@example.com")
+      (ok (run origin "init"))
+      (def old-u (string/trim ((ok (run origin "new" "task" "old" "--owner" "BR" "--criterion" "done" "--execute" "--id")) :stdout)))
+      (def gone-u (string/trim ((ok (run origin "new" "task" "gone" "--owner" "BR" "--criterion" "done" "--execute" "--id")) :stdout)))
+      (git-in origin "add" ".work")
+      (git-in origin "commit" "-q" "-m" (string "open both\n\nWork: " old-u "\nWork: " gone-u))
+      # Close gone-u before the shallow window
+      (ok (run origin "note" gone-u "evidence" "proof"))
+      (ok (run origin "phase" gone-u "finalize"))
+      (git-in origin "add" ".work")
+      (git-in origin "commit" "-q" "-m" (string "fin gone\n\nWork: " gone-u))
+      (ok (run origin "close" gone-u))
+      (git-in origin "add" "-A" ".work")
+      (git-in origin "commit" "-q" "-m" (string "close gone\n\nWork: " gone-u))
+      # Two code commits on old-u without touching STATE.md
+      (spit (string origin "/f1.txt") "1\n")
+      (git-in origin "add" "f1.txt")
+      (git-in origin "commit" "-q" "-m" (string "old step 1\n\nWork: " old-u))
+      (spit (string origin "/f2.txt") "2\n")
+      (git-in origin "add" "f2.txt")
+      (git-in origin "commit" "-q" "-m" (string "old step 2\n\nWork: " old-u))
+
+      (def shallow (string box "/shallow"))
+      (git-in box "clone" "-q" "--depth" "2" (string "file://" origin) shallow)
+      (git-in shallow "config" "user.name" "Test")
+      (git-in shallow "config" "user.email" "test@example.com")
+
+      # 5a. old-u's STATE.md was modified before the shallow cut (so shallow boundary falsely shows it added) -> incomplete-history
+      (def j-old (json/decode ((ok (run shallow "log" old-u "--since-state" "--json")) :stdout)))
+      (check (= "incomplete-history" (j-old "status")) (string/format "%q" j-old))
+      (check (= :null (j-old "state_commit")))
+      (def h-old (ok (run shallow "log" old-u "--since-state")))
+      (check (string/find (string "incomplete history for " old-u) (h-old :stdout)) (h-old :stdout))
+
+      # 5b. gone-u is absent from the shallow window entirely -> incomplete-history (not no-history!)
+      (def j-gone (json/decode ((ok (run shallow "log" gone-u "--since-state" "--json")) :stdout)))
+      (check (= "incomplete-history" (j-gone "status")) (string/format "%q" j-gone))
+
+      # 5c. Updating STATE.md strictly above the shallow boundary + 1 Work: commit -> ok!
+      (def shallow-tip (git-out shallow "rev-parse" "HEAD"))
+      (ok (run shallow "note" old-u "evidence" "caught up in shallow"))
+      (git-in shallow "add" ".work")
+      (git-in shallow "commit" "-q" "-m" (string "sync state\n\nWork: " old-u))
+      (def sync-sha (git-out shallow "rev-parse" "HEAD"))
+      (spit (string shallow "/f3.txt") "3\n")
+      (git-in shallow "add" "f3.txt")
+      (git-in shallow "commit" "-q" "-m" (string "after sync\n\nWork: " old-u))
+      (def j-sync (json/decode ((ok (run shallow "log" old-u "--since-state" "--json")) :stdout)))
+      (check (= "ok" (j-sync "status")) (string/format "%q" j-sync))
+      (check (= sync-sha (get-in j-sync ["state_commit" "sha"])))
+      (check (= 1 (j-sync "total")))
+      (check (deep= @["after sync"] (map |($ "subject") (j-sync "commits"))))
+
+      # 5d. Merging a side branch forked below sync-sha in a shallow repo -> incomplete-history
+      (git-in shallow "checkout" "-q" "-b" "shallow-side" shallow-tip)
+      (spit (string shallow "/side.txt") "s\n")
+      (git-in shallow "add" "side.txt")
+      (git-in shallow "commit" "-q" "-m" (string "side in shallow\n\nWork: " old-u))
+      (git-in shallow "checkout" "-q" "-")
+      (git-in shallow "merge" "-q" "--no-ff" "shallow-side" "-m" "merge shallow side")
+      (def j-side (json/decode ((ok (run shallow "log" old-u "--since-state" "--json")) :stdout)))
+      (check (= "incomplete-history" (j-side "status")) (string/format "%q" j-side)))
+
+    # 6. Grafted repo (info/grafts)
+    (with-repo
+      (fn [dir]
+        (def u (string/trim ((ok (run dir "new" "task" "grafted" "--owner" "BR" "--criterion" "ok" "--execute" "--id")) :stdout)))
+        (git-in dir "add" ".work")
+        (git-in dir "commit" "-q" "-m" (string "open\n\nWork: " u))
+        (def c-open (git-out dir "rev-parse" "HEAD"))
+        (spit (string dir "/g.txt") "1\n")
+        (git-in dir "add" "g.txt")
+        (git-in dir "commit" "-q" "-m" (string "step\n\nWork: " u))
+        (def c-step (git-out dir "rev-parse" "HEAD"))
+        (def grafts-path (string dir "/.git/info/grafts"))
+
+        # Grafting the STATE.md commit itself -> incomplete-history
+        (spit grafts-path (string c-open "\n"))
+        (def jg1 (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "incomplete-history" (jg1 "status")) (string/format "%q" jg1))
+
+        # Grafting a commit after STATE.md -> incomplete-history
+        (spit grafts-path (string c-step " " c-open "\n"))
+        (def jg2 (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "incomplete-history" (jg2 "status")) (string/format "%q" jg2))
+
+        # Malformed info/grafts -> incomplete-history
+        (spit grafts-path "not-a-valid-oid\n")
+        (def jg3 (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "incomplete-history" (jg3 "status")) (string/format "%q" jg3))
+
+        # Removing info/grafts restores normal ok outcome
+        (os/rm grafts-path)
+        (def jg4 (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (jg4 "status")) (string/format "%q" jg4))
+        (check (= 1 (jg4 "total")))
+
+        # Unrelated graft on another branch does not make complete HEAD history appear incomplete
+        (git-in dir "checkout" "-q" "-b" "other-branch" c-open)
+        (spit (string dir "/unrelated.txt") "u\n")
+        (git-in dir "add" "unrelated.txt")
+        (git-in dir "commit" "-q" "-m" "unrelated branch commit")
+        (def c-unrel (git-out dir "rev-parse" "HEAD"))
+        (git-in dir "checkout" "-q" "-")
+        (spit grafts-path (string c-unrel "\n"))
+        (def jg-unrel (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "ok" (jg-unrel "status")) (string/format "%q" jg-unrel))
+        (check (= 1 (jg-unrel "total")))
+        (os/rm grafts-path)
+
+        # 7. Malformed and unreadable shallow metadata (via .git/shallow or GIT_SHALLOW_FILE)
+        # yield advisory incomplete-history (exit 0), never a hard git failure.
+        (def bad-sh (string dir "/bad-shallow"))
+        (spit bad-sh "not-an-oid\n")
+        (def sh-opts {:env (merge (table/clone (os/environ)) {"GIT_SHALLOW_FILE" bad-sh})})
+        (def jsh-env (json/decode ((ok (run-with sh-opts dir "log" u "--since-state" "--json")) :stdout)))
+        (check (= "incomplete-history" (jsh-env "status")) (string/format "%q" jsh-env))
+        (check (string/find "malformed" (jsh-env "reason")) (string/format "%q" jsh-env))
+
+        (def dot-shallow (string dir "/.git/shallow"))
+        (spit dot-shallow "garbage-shallow\n")
+        (defer (protect (os/rm dot-shallow))
+          (def jsh-dot (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+          (check (= "incomplete-history" (jsh-dot "status")) (string/format "%q" jsh-dot))
+          (os/chmod dot-shallow 8r000)
+          (defer (protect (os/chmod dot-shallow 8r644))
+            (def jsh-unr (json/decode ((ok (run dir "log" u "--since-state" "--json")) :stdout)))
+            (check (= "incomplete-history" (jsh-unr "status")) (string/format "%q" jsh-unr))))))))
+
+# Skill documentation links & references checks (runs in both the canonical checkout and vendored copies)
+
+(def skill-dir
+  (let [norm (string/replace-all "\\" "/" cli)
+        scripts-dir (string/slice norm 0 (last (string/find-all "/" norm)))]
+    (string/slice scripts-dir 0 (last (string/find-all "/" scripts-dir)))))
+
+(defn- strip-front-matter-md [md]
+  (def text (string/replace-all "\r" "" md))
+  (if-let [m (peg/match ~(* "---\n" (thru "\n---\n") (position)) text)]
+    (string/slice text (m 0))
+    text))
+
+(defn- extract-md-links [md]
+  (def html (md4c/to-html (strip-front-matter-md md) {:github true}))
+  (def dom (lexbor/parse html))
+  (seq [el :in (lexbor/select dom "a[href], img[src]")
+        :let [dest (or (lexbor/attr el "href") (lexbor/attr el "src"))]
+        :when dest]
+    (string/trim dest)))
+
+(defn- heading-slugs [md]
+  (def html (md4c/to-html (strip-front-matter-md md) {:github true}))
+  (def dom (lexbor/parse html))
+  (def slugs @{})
+  (def seen @{})
+  (each el (lexbor/select dom "h1, h2, h3, h4, h5, h6")
+    (def raw (string/ascii-lower (lexbor/text el)))
+    (def base (->> raw
+                   (peg/replace-all ~(if-not (+ (range "az" "09") (set " -_") (range "\x80\xFF")) 1) "")
+                   (string/replace-all " " "-")))
+    (def n (get seen base 0))
+    (put seen base (+ n 1))
+    (put slugs (if (= n 0) base (string base "-" n)) true))
+  slugs)
+
+(defn- uri-scheme? [raw]
+  # Require at least two scheme characters before ':' so Windows drive paths (e.g. C:/foo) are not skipped.
+  (truthy? (peg/match ~(* (range "az" "AZ") (some (+ (range "az" "AZ") (range "09") (set "+.-"))) ":") raw)))
+
+(defn- norm-rel-under [base-dir raw]
+  (cond
+    (or (string/find "\\" raw) (string/find "%5c" (string/ascii-lower raw))) [false "contains backslash"]
+    (or (string/has-prefix? "/" raw) (peg/match ~(* (range "az" "AZ") ":") raw)) [false "absolute path"]
+    (let [joined (if (empty? base-dir) raw (string base-dir "/" raw))
+          out @[]]
+      (var escaped false)
+      (each part (string/split "/" joined)
+        (case part
+          "" nil
+          "." nil
+          ".." (if (empty? out) (set escaped true) (array/pop out))
+          (array/push out part)))
+      (if escaped [false "escapes skill directory"] [true (string/join out "/")]))))
+
+(defn- regular-under? [root rel]
+  (def parts (string/split "/" rel))
+  (var cur root)
+  (var ok true)
+  (var why nil)
+  (for i 0 (length parts)
+    (set cur (string cur "/" (parts i)))
+    (def mode (os/lstat cur :mode))
+    (def want (if (= i (- (length parts) 1)) :file :directory))
+    (unless (= mode want)
+      (set ok false)
+      (set why (cond
+                 (nil? mode) "does not exist"
+                 (= mode :link) "is a symlink"
+                 (string "expected " want ", got " mode)))
+      (break)))
+  [ok why])
+
+(defn- check-skill-links [root]
+  (def errs @[])
+  (def skill-md-path (string root "/SKILL.md"))
+  (unless (= :file (os/lstat skill-md-path :mode))
+    (array/push errs "SKILL.md missing or not a regular file")
+    (break errs))
+  (def skill-md (string/replace-all "\r" "" (slurp skill-md-path)))
+  (def dp-lines (or (peg/match ~(any (+ (* "DP=\"chirp " (<- (to "\""))) 1)) skill-md) @[]))
+  (if (not= 1 (length dp-lines))
+    (array/push errs (string "SKILL.md: want 1 DP=\"chirp ...\" line, found " (length dp-lines)))
+    (let [rel (first dp-lines)]
+      (cond
+        (or (string/has-prefix? "/" rel) (string/has-prefix? "." rel) (string/has-prefix? "$" rel)
+            (peg/match ~(* (range "az" "AZ") ":") rel)
+            (string/find "\\" rel)
+            (has-value? (string/split "/" rel) ".."))
+        (array/push errs (string "SKILL.md: DP path is not clean relative: " rel))
+        (let [[nok resolved] (norm-rel-under "" rel)]
+          (if (not nok)
+            (array/push errs (string "SKILL.md: DP path " rel " " resolved))
+            (let [[rok why] (regular-under? root resolved)]
+              (unless rok (array/push errs (string "SKILL.md: DP target " rel " " why)))))))))
+
+  (def refs-dir (string root "/references"))
+  (def ref-files @[])
+  (if (not= :directory (os/lstat refs-dir :mode))
+    (array/push errs "references/ missing or not a real directory")
+    (do
+      (each name (sorted (os/dir refs-dir))
+        (def rel (string "references/" name))
+        (def mode (os/lstat (string refs-dir "/" name) :mode))
+        (cond
+          (not= mode :file) (array/push errs (string rel ": not a regular file (mode " mode ")"))
+          (not (string/has-suffix? ".md" name)) (array/push errs (string rel ": unexpected non-.md file"))
+          (array/push ref-files rel)))
+      (when (empty? ref-files)
+        (array/push errs "references/: contains no .md files"))))
+
+  (def docs @{"SKILL.md" skill-md})
+  (each rel ref-files
+    (def [ok body] (protect (slurp (string root "/" rel))))
+    (if ok
+      (do
+        (def clean (string/replace-all "\r" "" (string body)))
+        (put docs rel clean)
+        (def non-empty (filter |(not (empty? (string/trim $))) (string/split "\n" clean)))
+        (def head (string/join (slice non-empty 0 (min 5 (length non-empty))) "\n"))
+        (unless (string/find "When to read:" head)
+          (array/push errs (string rel ": missing 'When to read:' opening line"))))
+      (array/push errs (string rel ": unreadable"))))
+
+  (def linked-refs @{})
+  (each rel-file (sorted (keys docs))
+    (def body (docs rel-file))
+    (def slash (last (string/find-all "/" rel-file)))
+    (def base-dir (if slash (string/slice rel-file 0 slash) ""))
+    (each raw (extract-md-links body)
+      (unless (uri-scheme? raw)
+        (def hash-i (string/find "#" raw))
+        (def path-part (if hash-i (string/slice raw 0 hash-i) raw))
+        (def frag (when hash-i (string/slice raw (+ hash-i 1))))
+        (if (empty? path-part)
+          (when (and frag (not (empty? frag)))
+            (unless ((heading-slugs body) frag)
+              (array/push errs (string rel-file ": broken anchor #" frag))))
+          (let [[ok resolved] (norm-rel-under base-dir path-part)]
+            (if (not ok)
+              (array/push errs (string rel-file ": link " raw " " resolved))
+              (let [[rok why] (regular-under? root resolved)]
+                (if (not rok)
+                  (array/push errs (string rel-file ": broken link " raw " -> " resolved " (" why ")"))
+                  (do
+                    (when (and (= rel-file "SKILL.md") (string/has-prefix? "references/" resolved))
+                      (put linked-refs resolved true))
+                    (def [sok target-body] (protect (slurp (string root "/" resolved))))
+                    (if (not sok)
+                      (array/push errs (string rel-file ": unreadable link target " resolved))
+                      (when (and frag (not (empty? frag)))
+                        (unless ((heading-slugs (string target-body)) frag)
+                          (array/push errs (string rel-file ": broken fragment " raw " in " resolved))))))))))))))
+
+  (each rel ref-files
+    (unless (linked-refs rel)
+      (array/push errs (string rel ": orphan reference file not linked from SKILL.md"))))
+  errs)
+
+(test "skill markdown links and references resolve cleanly and broken links fail"
+  (fn []
+    # 1. Real skill directory (works in both the canonical checkout and vendored copies)
+    (def real-errs (check-skill-links skill-dir))
+    (check (empty? real-errs) (string "skill link errors:\n" (string/join real-errs "\n")))
+
+    # 2. Negative tests in an isolated copy of the skill
+    (def box (tmp-dir))
+    (defer (sh/rm box)
+      (defn make-copy [name]
+        (def d (string box "/" name))
+        (sh/create-dirs (string d "/references"))
+        (sh/create-dirs (string d "/scripts"))
+        (spit (string d "/scripts/dev-proc.janet") "# stub\n")
+        (spit (string d "/SKILL.md")
+              (string "# dev-proc\n\n`DP=\"chirp scripts/dev-proc.janet\"`\n\n"
+                      "Read [a](references/a.md).\n"))
+        (spit (string d "/references/a.md")
+              "# A\n\n**When to read:** always.\n\nBack to [SKILL](../SKILL.md).\n")
+        d)
+
+      # Baseline copy passes
+      (def clean (make-copy "clean"))
+      (check (empty? (check-skill-links clean)) (string/format "%q" (check-skill-links clean)))
+
+      # Broken link in SKILL.md fails
+      (def bad-skill (make-copy "bad-skill"))
+      (spit (string bad-skill "/SKILL.md")
+            (string (slurp (string bad-skill "/SKILL.md")) "\nSee [missing](references/nope.md).\n"))
+      (def e1 (check-skill-links bad-skill))
+      (check (some |(and (string/find "SKILL.md" $) (string/find "references/nope.md" $)) e1)
+             (string/format "%q" e1))
+
+      # Broken relative link inside a reference file fails (e.g. wrong references/ prefix)
+      (def bad-ref (make-copy "bad-ref"))
+      (spit (string bad-ref "/references/a.md")
+            (string (slurp (string bad-ref "/references/a.md")) "\nSee [self](references/a.md).\n"))
+      (def e2 (check-skill-links bad-ref))
+      (check (some |(and (string/find "references/a.md" $) (string/find "does not exist" $)) e2)
+             (string/format "%q" e2))
+
+      # Reference-style link, nested image in link, multiline destination, and link after unmatched '['
+      (def md-edges (make-copy "md-edges"))
+      (spit (string md-edges "/SKILL.md")
+            (string (slurp (string md-edges "/SKILL.md"))
+                    "\n[r][missing-ref]\n\n[missing-ref]: references/ref-missing.md\n\n"
+                    "[![img](references/missing.png)](references/a.md)\n\n"
+                    "[multi](\nreferences/multi-missing.md)\n\n"
+                    "[unmatched then [broken](references/after-unmatched.md)\n"))
+      (def em (check-skill-links md-edges))
+      (each needle ["ref-missing.md" "missing.png" "multi-missing.md" "after-unmatched.md"]
+        (check (some |(string/find needle $) em) (string "missed " needle " in " (string/format "%q" em))))
+
+      # Link escaping skill directory fails
+      (def esc (make-copy "esc"))
+      (spit (string esc "/SKILL.md")
+            (string (slurp (string esc "/SKILL.md")) "\nSee [out](../outside.md).\n"))
+      (def e3 (check-skill-links esc))
+      (check (some |(string/find "escapes skill directory" $) e3) (string/format "%q" e3))
+
+      # Windows drive path and backslash path fail rather than being skipped as URI schemes
+      (def win-paths (make-copy "win-paths"))
+      (spit (string win-paths "/SKILL.md")
+            (string (slurp (string win-paths "/SKILL.md"))
+                    "\n[drive](C:/missing.md) and [bs](references\\a.md).\n"))
+      (def ew (check-skill-links win-paths))
+      (check (some |(and (string/find "C:/missing.md" $) (string/find "absolute path" $)) ew)
+             (string/format "%q" ew))
+      (check (some |(and (string/find "references" $) (string/find "backslash" $)) ew)
+             (string/format "%q" ew))
+
+      # DP paths with internal '..', Windows drive prefix, or backslashes fail
+      (each [tag dp-path] [["dp-dotdot" "scripts/../scripts/dev-proc.janet"]
+                           ["dp-drive" "C:/scripts/dev-proc.janet"]
+                           ["dp-bs" "scripts\\dev-proc.janet"]]
+        (def bad-dp (make-copy tag))
+        (spit (string bad-dp "/SKILL.md")
+              (string "# dev-proc\n\n`DP=\"chirp " dp-path "\"`\n\nRead [a](references/a.md).\n"))
+        (def ed (check-skill-links bad-dp))
+        (check (some |(string/find "not clean relative" $) ed)
+               (string tag ": " (string/format "%q" ed))))
+
+      # Orphan reference file not linked from SKILL.md fails
+      (def orphan (make-copy "orphan"))
+      (spit (string orphan "/references/extra.md") "# Extra\n\n**When to read:** extra.\n")
+      (def e4 (check-skill-links orphan))
+      (check (some |(and (string/find "references/extra.md" $) (string/find "orphan" $)) e4)
+             (string/format "%q" e4))
+
+      # Broken fragment fails
+      (def bad-frag (make-copy "bad-frag"))
+      (spit (string bad-frag "/SKILL.md")
+            (string (slurp (string bad-frag "/SKILL.md")) "\nSee [a](references/a.md#no-such-heading).\n"))
+      (def e5 (check-skill-links bad-frag))
+      (check (some |(string/find "broken fragment" $) e5) (string/format "%q" e5))
+
+      # Symlinked reference inside skill directory fails (on POSIX)
+      (unless (index-of (os/which) [:windows :mingw])
+        (def sym (make-copy "sym"))
+        (spit (string box "/outside.md") "# Out\n\n**When to read:** never.\n")
+        (os/symlink (string box "/outside.md") (string sym "/references/link.md"))
+        (spit (string sym "/SKILL.md")
+              (string (slurp (string sym "/SKILL.md")) "\nSee [link](references/link.md).\n"))
+        (def e6 (check-skill-links sym))
+        (check (some |(string/find "references/link.md" $) e6) (string/format "%q" e6))))))
 
 # Run tests concurrently with a bounded worker pool: each test isolates its own temp directory and
 # spawns children with :cd rather than mutating the process working directory.

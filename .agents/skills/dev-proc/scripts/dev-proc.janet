@@ -436,6 +436,87 @@
        (filter (fn [[_ text]] (some |(index-of (fm/jtrim $) todo) (string/split "\n" text)))
                (sections-of body))))
 
+# Removes HTML comments (`<!-- ... -->`) outside fenced code blocks, leaving unclosed comments
+# intact as `strip-html-comments` does. Preserves line boundaries so `## ` headings inside a
+# comment cannot split or spoof a section.
+(defn- strip-unfenced-html-comments [body]
+  (def out @"")
+  (var pending nil)
+  (var fence nil)
+  (def lines (string/split "\n" body))
+  (for idx 0 (length lines)
+    (def raw (lines idx))
+    (def nl (if (< (+ idx 1) (length lines)) "\n" ""))
+    (def line (if (string/has-suffix? "\r" raw) (string/slice raw 0 -2) raw))
+    (if (not (nil? fence))
+      (do
+        (buffer/push out raw nl)
+        (set fence (dirs/fence-step fence line)))
+      (if pending
+        (if-let [c (string/find "-->" raw)]
+          (do
+            (set pending nil)
+            (var i (+ c 3))
+            (var rest-done false)
+            (while (and (not rest-done) (< i (length raw)))
+              (if-let [o (string/find "<!--" raw i)]
+                (do
+                  (buffer/push out (string/slice raw i o))
+                  (if-let [c2 (string/find "-->" raw (+ o 4))]
+                    (set i (+ c2 3))
+                    (do
+                      (set pending (buffer (string/slice raw o) nl))
+                      (set rest-done true))))
+                (do
+                  (buffer/push out (string/slice raw i) nl)
+                  (set rest-done true))))
+            (when (and (not rest-done) (nil? pending))
+              (buffer/push out nl)))
+          (buffer/push pending raw nl))
+        (let [next-fence (dirs/fence-step nil line)]
+          (if next-fence
+            (do
+              (set fence next-fence)
+              (buffer/push out raw nl))
+            (do
+              (var i 0)
+              (var done false)
+              (while (and (not done) (< i (length raw)))
+                (if-let [o (string/find "<!--" raw i)]
+                  (do
+                    (buffer/push out (string/slice raw i o))
+                    (if-let [c (string/find "-->" raw (+ o 4))]
+                      (set i (+ c 3))
+                      (do
+                        (set pending (buffer (string/slice raw o) nl))
+                        (set done true))))
+                  (do
+                    (buffer/push out (string/slice raw i) nl)
+                    (set done true))))
+              (when (and (not done) (nil? pending))
+                (buffer/push out nl))))))))
+  (when pending (buffer/push out pending))
+  (string out))
+
+# Whether one line of `## Evidence` (after stripping HTML comments) is blank or placeholder text.
+(defn- evidence-placeholder-line? [line]
+  (def t (fm/jtrim line))
+  (def item (cond
+              (string/has-prefix? "- " t) (fm/jtrim (string/slice t 2))
+              (string/has-prefix? "* " t) (fm/jtrim (string/slice t 2))
+              t))
+  (or (empty? item)
+      (= item "-")
+      (= item "*")
+      (= item "TODO")
+      (= item "TODO:")
+      (string/has-prefix? "TODO: " item)))
+
+# Whether `## Evidence` is absent, empty, HTML-comment-only, or placeholder lines only.
+(defn- empty-evidence? [body]
+  (all evidence-placeholder-line?
+       (string/split "\n" (section (strip-unfenced-html-comments body) "Evidence"))))
+
 # What git writes into a commit message file for the editor, which tells hooks (they are not told)
 # which comment prefix this commit uses: core.commentChar may be `auto`, and then git picks one.
 (def- TEMPLATE-LINE " Please enter the commit message")
@@ -549,13 +630,86 @@
 # `priority` is a string, or nil to clear it.
 (defn- prioritised [text priority] (edit-doc text (fn [front body] [(fm-set front "priority" priority) body])))
 
+# A scalar front matter field as JSON: always a string, a list joined by ", "; nil (left out) when unset.
+(defn- fm-string [front k]
+  (def v (fm/fm-get front k))
+  (fm/some-str (if (string? v) v (string/join (or v []) ", "))))
+
+# A strictly scalar front matter field as JSON: a non-empty string only; lists and empty values are left out.
+(defn- fm-scalar [front k]
+  (def v (fm/fm-get front k))
+  (when (string? v) (fm/some-str v)))
+
+# Legacy template text in ## Next before comments replaced it.
+(def- NEXT-TEMPLATE "- TODO")
+
+# Prefix used by `hold` on line 1 of ## Next. Prevents a hold reason from becoming a Markdown
+# heading (`## `), opening a code fence (``` / ~~~), or colliding with legacy `- TODO`, and lets
+# `release` cleanly remove only the managed hold line while keeping any cursor text below it.
+(def- HOLD-PREFIX "Hold: ")
+
+(defn- hold-line-of [reason] (string HOLD-PREFIX reason))
+
+# Splits a unit's ## Next body (with HTML comments removed) into [first-line rest], where
+# `first-line` is the first non-blank line (nil if empty or legacy "- TODO") and `rest` is the
+# remaining trimmed text after that line (nil if none).
+(defn- next-parts [body]
+  (def clean (fm/jtrim (strip-html-comments (section body "Next"))))
+  (if (or (empty? clean) (= clean NEXT-TEMPLATE))
+    [nil nil]
+    (let [lines (string/split "\n" clean)
+          idx (find-index |(not (empty? (fm/jtrim $))) lines)]
+      (if (nil? idx)
+        [nil nil]
+        [(fm/jtrim (lines idx))
+         (fm/some-str (fm/jtrim (string/join (slice lines (+ idx 1)) "\n")))]))))
+
 # Lifts the hold in `field` (and clears `awaiting_since` with `awaiting`). A unit left with open
 # children keeps no Next (its present is theirs), so `clear-next?` empties it in the same write.
+# On a leaf unit whose Next begins with a managed `Hold: …` line, release removes that line while
+# preserving any cursor text below it (hand-written Next lines without `Hold: ` stay untouched).
 (defn- released [text field clear-next?]
   (edit-doc text (fn [front body]
                    [(let [f (fm-set front field nil)]
                       (if (= field "awaiting") (fm-set f "awaiting_since" nil) f))
-                    (if (and clear-next? (section-range body "Next")) (replace-section body "Next" "") body)])))
+                    (cond
+                      (and clear-next? (section-range body "Next"))
+                      (replace-section body "Next" "")
+                      (and (= field "awaiting") (section-range body "Next"))
+                      (let [[first-line rest-text] (next-parts body)]
+                        (if (and first-line (string/has-prefix? HOLD-PREFIX first-line))
+                          (replace-section body "Next" (or rest-text ""))
+                          body))
+                      body)])))
+
+# Holds a unit (`awaiting: owner` + `awaiting_since` + leading `Hold: <reason>` line in `## Next`)
+# or a backlog item (`needs: owner`, never `awaiting_since`, optionally noting the reason in
+# `## Notes`). Holding an already-held unit updates the reason line while keeping its existing
+# valid `awaiting_since` and any cursor text below the reason line.
+(defn- held [text backlog? reason note-backlog?]
+  (edit-doc text
+            (fn [front body]
+              (if backlog?
+                [(fm-set front "needs" "owner")
+                 (if note-backlog? (append-to-notes body (string "- held: " reason)) body)]
+                (do
+                  (need-section body "Next")
+                  (def already-held? (not (nil? (fm-string front "awaiting"))))
+                  (def existing-since (fm-scalar front "awaiting_since"))
+                  (def f1 (fm-set front "awaiting" "owner"))
+                  (def f2 (if (and already-held? existing-since (valid-iso-date? existing-since))
+                            f1
+                            (fm-set f1 "awaiting_since" (today) "awaiting")))
+                  (def line (hold-line-of reason))
+                  (def [first-line rest-text] (next-parts body))
+                  (def kept-cursor
+                    (if already-held?
+                      rest-text
+                      (let [existing (fm/some-str (fm/jtrim (strip-html-comments (section body "Next"))))]
+                        (when (and existing (not= existing NEXT-TEMPLATE) (not= existing line))
+                          existing))))
+                  (def new-next (if kept-cursor (string line "\n\n" kept-cursor) line))
+                  [f2 (replace-section body "Next" new-next)])))))
 
 # ---------- model
 
@@ -566,16 +720,20 @@
   (def m (peg/match unit-dir-peg entry))
   (def name (if m (m 1) entry))
   (def unit-problems @[])
-  (def u @{:id (if m (m 0) entry) :label (string type "/" name) :type type :name name
+  (def u @{:id (if m (m 0) entry) :valid-dir (truthy? m) :label (string type "/" name) :type type :name name
            :dir udir :state-path state-path :body "" :problems unit-problems})
   (unless m (array/push unit-problems (string "directory \"" entry "\" must be U-<16 base32 chars>-<kebab-name>")))
   (if (= (refusal state-path :file) NO-FILE)
     (array/push unit-problems "missing STATE.md")
-    (let [[ok d] (protect (fm/parse-doc (read-doc state-path budget)))]
-      (if ok
-        (do (put u :fm (d :fm)) (put u :body (d :body))
-            (unless (d :fm) (array/push unit-problems "STATE.md has no front matter")))
-        (array/push unit-problems (string d)))))
+    (let [[rok raw] (protect (read-doc state-path budget))]
+      (if (not rok)
+        (do (put u :unread true)
+            (array/push unit-problems (string raw)))
+        (let [[pok d] (protect (fm/parse-doc raw))]
+          (if pok
+            (do (put u :fm (d :fm)) (put u :body (d :body))
+                (unless (d :fm) (array/push unit-problems "STATE.md has no front matter")))
+            (array/push unit-problems (string d)))))))
   u)
 
 # Whether the root's documents are in the repo's history: an out-of-band root has none, so a directive
@@ -593,23 +751,31 @@
   (def units @[])
   (def records @[])
   (def problems (if (desc :refused) @[(desc :refused)] @[]))
+  (var incomplete (truthy? (desc :refused)))
   (def root @{:dir dir :base (desc :base) :oob (desc :oob) :named (desc :named) :scope (desc :scope)
               :refused (desc :refused) :units units :records records :problems problems})
   # The names in a directory to descend into, or nil; a link is reported and left alone.
-  (defn enter [path what]
+  (defn enter [path what &opt units?]
     (def why (refusal path :directory))
     (cond
       (nil? why) (let [[names why] (budgeted-listing path what budget)]
-                   (when why (array/push problems (string what ": " why)))
+                   (when why
+                     (array/push problems (string what ": " why))
+                     (when units? (set incomplete true)))
                    names)
-      (= why LINK) (do (array/push problems (string what ": " LINK ", not followed")) nil)))
+      (= why LINK) (do (array/push problems (string what ": " LINK ", not followed"))
+                       (when units? (set incomplete true))
+                       nil)
+      (not= why NO-FILE) (do (when units? (set incomplete true)) nil)))
   (unless (desc :refused)
     (each type TYPES
-      (when-let [entries (enter (pjoin dir type) type)]
+      (when-let [entries (enter (pjoin dir type) type true)]
         (each entry entries
           (def udir (pjoin dir type entry))
-          (when-let [_ (enter udir (string type "/" entry))]
-            (array/push units (load-unit dir type entry budget))))))
+          (when-let [_ (enter udir (string type "/" entry) true)]
+            (def u (load-unit dir type entry budget))
+            (when (u :unread) (set incomplete true))
+            (array/push units u)))))
     (each kind RECORD-KINDS
       (def spec (RECORDS kind))
       (when-let [names (enter (pjoin dir (spec :dir)) (spec :dir))]
@@ -628,7 +794,13 @@
                     (unless (d :fm) (array/push rec-problems "no front matter")))
                 (array/push rec-problems (string d))))
             (array/push records r))))))
+  (put root :incomplete incomplete)
   root)
+
+# Whether a loaded unit entry is a genuinely active, valid unit (properly named directory matching
+# unit-dir-peg, valid U-… id, and parsed STATE.md front matter).
+(defn- active-unit? [u]
+  (and (u :valid-dir) (string? (u :id)) (truthy? (peg/match unit-id-peg (u :id))) (truthy? (u :fm))))
 
 (defn- parent-of [u]
   (def p (fm/fm-get (u :fm) "parent"))
@@ -986,8 +1158,9 @@
 
 # What a command changed, for one commit: its subject, the paths it touched, and the trailers that
 # make dig find it again. `body` is a person's own words, which stay out of the trailer block.
-(defn- change-of [subject paths &named work supersedes decision body]
-  {:subject subject :paths paths :body body
+# `saved-note`, when set, is printed only once the save commit actually succeeds.
+(defn- change-of [subject paths &named work supersedes decision body saved-note]
+  {:subject subject :paths paths :body body :saved-note saved-note
    :trailers [;(map |["Work" $] (or work []))
               ;(map |["Supersedes" $] (or supersedes []))
               ;(if decision [["Decision" decision]] [])]})
@@ -1012,8 +1185,11 @@
 (defn- save-after [root change]
   (def [state info] (or (save-run root change) []))
   (case state
-    :failed (eprint "dev-proc: warn  the change is made but not saved: " (dirs/escape info)
-                    "\n  save it with `dev-proc save --root " (dirs/escape (sh-quote (root :dir))) "`")
+    :saved (when-let [note (change :saved-note)] (print note))
+    :failed (let [msg (when-let [b (change :body)]
+                        (string " --message " (sh-quote (save/single-line (string (change :subject) " — " b)))))]
+              (eprint "dev-proc: warn  the change is made but not saved: " (dirs/escape info)
+                      "\n  save it with `dev-proc save --root " (dirs/escape (sh-quote (root :dir))) (or msg "") "`"))
     :clean (when info
              (eprint "dev-proc: warn  the change is made but git sees nothing to save, as it hides "
                      (dirs/escape (string/join (slice info 0 (min 3 (length info))) ", "))
@@ -1077,16 +1253,28 @@
     (not (and real real-top (inside? real-top real)))
     (string "work dir leads outside the repo (to " (or real "nowhere") "), so it is not read" pick)))
 
+# Whether two paths name the same directory, either lexically or after resolving symlinks.
+(defn- same-path? [a b]
+  (and a b
+       (or (= a b)
+           (let [ra (real-path a) rb (real-path b)]
+             (and ra rb (= ra rb))))))
+
 # Where a root came from: :named is the operator's own choice (--root, DEV_PROC_ROOT, dev-proc.root),
 # :found was found by searching the repo, and :loose is a root found outside a git repo, with no repo
 # top to keep it inside. A root given with --root outside a repo is :named.
 (defn- root-desc [dir top configured origin run-top]
   # :named, which only the person's own choice sets, is what lets dev-proc commit the root (save-scope);
   # :run-top, the top of the repo the command runs in (nil outside one), is what keeps that repo from
-  # offering its own.
+  # offering its own. Canonical aliases of `configured` and symlinks leaving `top` stay out-of-band.
+  (def real-top (or (real-path top) top))
+  (def real-dir (real-path dir))
+  # :found symlinks must reach work-dir-refusal below (so they are refused, not silently :oob).
+  (def outside? (or (not (inside? top dir))
+                    (and (not= origin :found) real-dir (not (inside? real-top real-dir)))))
   (merge
     (cond
-      (or (= dir configured) (not (inside? top dir))) {:dir dir :base top :oob true}
+      (or (same-path? dir configured) outside?) {:dir dir :base top :oob true}
       {:dir dir :base (dirname dir) :oob (ignored? top dir)
        :refused (when (= origin :found) (work-dir-refusal top dir))})
     {:named (= origin :named) :run-top run-top}))
@@ -1122,14 +1310,14 @@
       (def [ok w] (work-of d))
       (when (and ok (= DEFAULT-WORK w)) (put roots (pjoin d DEFAULT-WORK) true))))
   (def out (map |(root-desc $ top configured :found top)
-                (sort (filter |(and (present? $) (not= $ configured)) (keys roots)))))
+                (sort (filter |(and (present? $) (not (same-path? $ configured))) (keys roots)))))
   # A directory whose .dev-proc.toml cannot be used has no work dir to read; that is its problem to
   # report, not one to stop the others for.
   (each d (sort (keys work-dirs))
     (def [ok e] (work-dirs d))
     (unless ok
       (def fallback (pjoin d DEFAULT-WORK))
-      (array/push out {:dir fallback :base d :oob (= fallback configured) :refused (error-text e)})))
+      (array/push out {:dir fallback :base d :oob (same-path? fallback configured) :refused (error-text e)})))
   (when (and configured (exists? configured))
     (array/push out (root-desc configured top configured :named top)))
   out)
@@ -1144,6 +1332,115 @@
       (die-missing-root "dev-proc.root" configured))
     (die-no-work-dir "in this repo"))
   roots)
+
+# Team work dirs only, filtered before loading so hooks, trailers and bindings never read private
+# out-of-band documents or spend the command's budget on them.
+(defn- team-roots [ctx]
+  (map |(load-root $ (ctx :budget)) (filter |(not ($ :oob)) (all-roots ctx))))
+
+# ---------- worktree binding
+
+# Per-worktree binding file inside this worktree's own git dir (never shared across worktrees and
+# never modifies repo-wide git config). Nil outside a git repo.
+(defn- bind-file [ctx]
+  (when (ctx :git)
+    (pjoin (fm/jtrim (git ["rev-parse" "--path-format=absolute" "--git-dir"] (ctx :top))) "dev-proc-bind")))
+
+# Reads the current worktree's binding file: nil when unbound, {:id "U-…"}, or {:problem "…"}.
+(defn- read-binding [ctx]
+  (when-let [p (bind-file ctx)]
+    (def why (refusal p :file))
+    (cond
+      (= why NO-FILE) nil
+      why {:problem (string "worktree binding not read: " why)}
+      (let [[ok text] (protect (read-doc p))]
+        (if (not ok)
+          {:problem (string "worktree binding not read: " text)}
+          (let [id (fm/jtrim text)]
+            (if (peg/match unit-id-peg id)
+              {:id id}
+              {:problem (string "worktree binding is malformed: " (dirs/escape id))})))))))
+
+# Writes `id` to this worktree's binding file atomically via a temp file in the worktree's git dir.
+(defn- write-binding [ctx id]
+  (def p (bind-file ctx))
+  (def dir (dirname p))
+  (when-let [why (refusal dir :directory)] (error (string "cannot write worktree binding: " why)))
+  (def why (refusal p :file))
+  (unless (or (nil? why) (= why NO-FILE))
+    (error (string "cannot write worktree binding: " why)))
+  (def tmp (pjoin dir (string ".dev-proc-bind-tmp-" (string/join (map |(string/format "%02x" $) (os/cryptorand 6))))))
+  (def f (os/open tmp :wec 8r600))
+  (var renamed false)
+  (defer (unless renamed (protect (os/rm tmp)))
+    (defer (:close f)
+      (:write f (string id "\n")))
+    (os/rename tmp p)
+    (set renamed true)))
+
+# Removes this worktree's binding file; returns true if one was removed, false if already unbound.
+(defn- clear-binding [ctx]
+  (def p (bind-file ctx))
+  (def st (os/lstat p))
+  (cond
+    (nil? st) false
+    (= (st :mode) :directory) (error "cannot clear worktree binding: dev-proc-bind is a directory")
+    (do (os/rm p) true)))
+
+# Resolves the worktree's binding against active, valid units of team roots only (never out-of-band
+# roots). Returns nil when unbound, {:state :problem :problem …}, {:state :active :id :unit :root},
+# {:state :unknown :id :why} when a team root could not be fully scanned (refused, unreadable, or
+# past the read budget), or {:state :missing :id}. When `hint-root` is given, it is checked first
+# and never reloaded during fallback so the shared read/entry budget is not spent twice on it.
+(defn- resolve-binding [ctx &opt roots hint-root]
+  (when-let [raw (read-binding ctx)]
+    (if (raw :problem)
+      {:state :problem :problem (raw :problem)}
+      (let [id (raw :id)
+            hint-team? (and hint-root (not (hint-root :oob)))]
+        (or (when (and hint-team? (not (hint-root :refused)))
+              (when-let [u (find |(and (= ($ :id) id) (active-unit? $)) (hint-root :units))]
+                {:state :active :id id :unit u :root hint-root}))
+            (do
+              (var incomplete (truthy? (and hint-team? (hint-root :incomplete))))
+              (var hit nil)
+              (def others
+                (if roots
+                  (filter |(not (and hint-team? (same-path? ($ :dir) (hint-root :dir)))) roots)
+                  (map |(load-root $ (ctx :budget))
+                       (filter |(and (not ($ :oob))
+                                     (not (and hint-team? (same-path? ($ :dir) (hint-root :dir)))))
+                               (all-roots ctx)))))
+              (each r others
+                (unless (or hit (r :oob))
+                  (when (r :incomplete) (set incomplete true))
+                  (unless (r :refused)
+                    (when-let [u (find |(and (= ($ :id) id) (active-unit? $)) (r :units))]
+                      (set hit {:state :active :id id :unit u :root r})))))
+              (cond
+                hit hit
+                incomplete {:state :unknown :id id
+                            :why "could not scan all team work dirs (refused, unreadable, or past the read budget)"}
+                {:state :missing :id id})))))))
+
+# Populates `parents` (unit-id -> parent-id) from active usable units in `root`.
+(defn- add-live-parents [parents root]
+  (each u (root :units)
+    (when (active-unit? u)
+      (when-let [p (parent-of u)]
+        (when (peg/match unit-id-peg p) (put parents (u :id) p)))))
+  parents)
+
+# Whether `id` equals `bound-id` or walks via `parents` (id -> parent-id) up to `bound-id` (cycle-safe).
+(defn- ancestor-matches? [parents bound-id id]
+  (var cur id)
+  (def seen @{})
+  (var matched false)
+  (while (and cur (not matched) (not (seen cur)))
+    (if (= cur bound-id)
+      (set matched true)
+      (do (put seen cur true) (set cur (parents cur)))))
+  matched)
 
 (defn- nearest-root [cwd top]
   (var d cwd)
@@ -1274,16 +1571,6 @@
   (def owner (let [o (string/join (list-of (fm/fm-get front "owner")) ", ")] (if (empty? o) "—" o)))
   (def warn (if (empty? (u :problems)) "" (string "  ⚠ " (string/join (u :problems) "; "))))
   (string (show u) "  [" (jstr (or (fm/fm-get front "phase") "?")) "]  owner: " owner warn))
-
-# A scalar front matter field as JSON: always a string, a list joined by ", "; nil (left out) when unset.
-(defn- fm-string [front k]
-  (def v (fm/fm-get front k))
-  (fm/some-str (if (string? v) v (string/join (or v []) ", "))))
-
-# A strictly scalar front matter field as JSON: a non-empty string only; lists and empty values are left out.
-(defn- fm-scalar [front k]
-  (def v (fm/fm-get front k))
-  (when (string? v) (fm/some-str v)))
 
 # A unit with open children that is not held has no cursor of its own: its present is its children.
 # A held unit keeps one, as the reason for the hold lasts exactly as long as the hold.
@@ -1730,12 +2017,29 @@
       (status-one ctx root (find-unit root id) args))
     (break))
   (note-unsaved root)
+  (def binding (resolve-binding ctx nil root))
+  (when (and binding (= (binding :state) :problem))
+    (array/push (root :problems) (binding :problem)))
   (def units (root :units))
   (def ch (channel ctx args))
   (def views (directive-view ctx args root))
   (if (args "json")
     (print-json
       (jobj "root" (shown (ctx :top) (root :dir))
+            "bound" (when binding
+                      (case (binding :state)
+                        :active (jobj "id" (binding :id)
+                                      "label" (get-in binding [:unit :label])
+                                      "root" (shown (ctx :top) (get-in binding [:root :dir]))
+                                      "active" true)
+                        :missing (jobj "id" (binding :id)
+                                       "active" false
+                                       "status" "closed or gone")
+                        :unknown (jobj "id" (binding :id)
+                                       "active" :null
+                                       "status" "unknown"
+                                       "why" (binding :why))
+                        nil))
             "units" (map (fn [u]
                            (def front (u :fm))
                            (jobj "id" (u :id) "label" (u :label) "phase" (or (fm/fm-get front "phase") :null)
@@ -1754,6 +2058,15 @@
             "directive_problems" (channel-problems ch)))
     (do
       (print "root: " (shown (ctx :top) (root :dir)) (if (root :oob) "  (out-of-band)" ""))
+      (when binding
+        (case (binding :state)
+          :active (print "bound: " (show (binding :unit))
+                         (if (not (same-path? (get-in binding [:root :dir]) (root :dir)))
+                           (string " (in " (shown (ctx :top) (get-in binding [:root :dir])) ")")
+                           ""))
+          :missing (print "bound: " (binding :id) " (closed or gone — run `dev-proc bind --clear` or bind an active unit)")
+          :unknown (print "bound: " (binding :id) " (status unknown: " (binding :why) ")")
+          nil))
       (each p (root :problems) (print "  ⚠ " p))
       (when (root :unsaved)
         (print (root :unsaved) " unsaved" (if (> (root :unsaved) 0) " (`dev-proc save` commits them)" "")))
@@ -1863,23 +2176,36 @@
                    (= (string/slice (m 0) 0 1) ((RECORDS kind) :prefix)))
           {:record (m 0) :kind kind})))))
 
+# A note's or reason's text on one line: collapses control characters and whitespace so it neither
+# ends a line early nor opens a heading, and breaks HTML comment openers so Markdown stays intact.
+(def- blank-run (peg/compile ~(some (+ (range "\x00\x20") "\x7f"))))
+
+(defn- one-line [text]
+  (string/replace-all "<!--" "<! --" (string/trim (peg/replace-all blank-run " " text))))
+
 # Moves the unit through the gate and returns [line forced?]; dies when the gate is closed.
-# Routine transitions leave no log line (git history records them). A forced override keeps its note
-# in the commit message (and in ## Notes where there is no git history).
-(defn- move-phase [root u to force]
+# Routine transitions leave no log line (git history records them). A forced override requires a
+# reason, which goes into the save commit (saved root), ## Notes (no-history root), or stdout for
+# the commit message (team / manually committed root).
+(defn- move-phase [root u to force &opt reason]
   (def from (fm/fm-get (u :fm) "phase"))
   (if (and (= from to) (index-of to PHASES))
     [(string (show u) " already in " to) false]
     (do
-      (def forced (pass-gate root u to force "(--force to override, and explain why in the commit message)"))
+      (def forced (pass-gate root u to force "(--force --reason \"…\" to override)"))
       (def updated (phased (read-doc (u :state-path)) to))
       (def no-history? (and forced (= :none ((history-of (root :dir)) :state))))
+      (def saved? (and forced (saves? root)))
       (write-doc (u :state-path)
                  (if no-history?
-                   (noted updated (string (today) " phase " (jstr from) " → " to " (forced)"))
+                   (noted updated (string (today) " phase " (jstr from) " → " to " (forced): " reason))
                    updated))
       [(string (show u) ": " (jstr from) " → " to
-               (if forced (if no-history? " (forced — noted in Notes)" " (forced — explain why in the commit message)") ""))
+               (cond
+                 (not forced) ""
+                 no-history? " (forced — noted in Notes)"
+                 saved? " (forced)"
+                 (string " (forced — include in the commit message:)\n  Force reason: " reason)))
        forced])))
 
 # The documents `new --with` adds beside STATE.md, by the word that asks for each.
@@ -1976,11 +2302,27 @@
 
 (defn- cmd-phase [ctx args]
   (def [id to] (args :pos))
+  (def force (args "force"))
+  (def scrap (args "scrap"))
+  (def raw-reason (args "reason"))
+  (def reason (when raw-reason (fm/some-str (one-line raw-reason))))
+  (when (and force (nil? reason))
+    (die "--force requires --reason \"…\" explaining why the gate is bypassed"))
+  (when (and (not force) (not (nil? raw-reason)))
+    (die "--reason is only for --force"))
+  (when (and scrap (not= to "finalize"))
+    (die "--scrap is only for phase finalize"))
   (def root ((ctx :root)))
   (def u (find-unit-to-change root id))
-  (def [line forced] (move-phase root u to (args "force")))
+  (def from (fm/fm-get (u :fm) "phase"))
+  (def [line forced] (move-phase root u to force reason))
   (print line)
-  (change-of (string (u :label) ": phase " to (if forced " (forced)" "")) [(u :dir)] :work [(u :id)]))
+  (when (and (= to "finalize") (not= from "finalize") (not scrap) (empty-evidence? (u :body)))
+    (eprint "dev-proc: warn  " (show u) ": ## Evidence is empty or still template text — add proof before closing (pass --scrap if scrapping)"))
+  (change-of (string (u :label) ": phase " to (if forced " (forced)" "")) [(u :dir)]
+             :work [(u :id)]
+             :body (when forced (string "Force reason: " reason))
+             :saved-note (when forced (string "  Force reason recorded in save commit: " reason))))
 
 (def NOTE-SECTIONS {"next" "Next" "evidence" "Evidence" "harvest" "Harvest"})
 
@@ -2008,13 +2350,17 @@
   (need-section (u :body) heading)
   (when (and (= sec "next") (cursorless? root u))
     (error (string (show u) " has open children, so its present is theirs and its plan belongs in Scope or PLAN.md, not in Next (unless it is held: awaiting)")))
+  (def held? (and (= sec "next") (not (nil? (fm-string (u :fm) "awaiting")))))
+  (def [hold-line _] (if held? (next-parts (u :body)) [nil nil]))
+  (def next-kept? (and hold-line (not= (fm/jtrim (first (string/split "\n" text))) hold-line)))
+  (def next-text (if next-kept? (string hold-line "\n\n" text) text))
   (write-doc (u :state-path)
         (dump-doc (u :fm)
                   (case sec
                     "evidence" (append-to-section (u :body) heading (string "- " text))
                     "harvest" (append-to-section (u :body) heading (string "- [ ] " text))
-                    (replace-section (u :body) heading text))))
-  (print (show u) ": " sec " updated")
+                    (replace-section (u :body) heading next-text))))
+  (print (show u) ": " sec " updated" (if next-kept? " (hold reason kept)" ""))
   (change-of (string (u :label) ": " sec) [(u :dir)] :work [(u :id)]))
 
 (defn- cmd-rescope [ctx args]
@@ -2150,6 +2496,23 @@
   (print (r :id) ": " (if importance (string "importance " importance) "importance cleared (local)"))
   (change-of (string (r :id) ": importance") [(r :file)]))
 
+# `awaiting` holds a unit and `needs` a backlog item for the owner; either is set here.
+(defn- cmd-hold [ctx args]
+  (def [ref & words] (args :pos))
+  (unless ref (die "usage: hold <unit|B-…> \"reason\""))
+  (def reason (fm/some-str (one-line (string/join (or words []) " "))))
+  (unless reason (die "a hold needs a reason"))
+  (def root ((ctx :root)))
+  (def backlog? (backlog-ref? ref))
+  (def target (if backlog? (find-backlog-to-change root ref) (find-unit-to-change root ref)))
+  (def field (hold-field target))
+  (def what (if backlog? ref (show target)))
+  (def file (document-of target))
+  (unless backlog? (need-section (target :body) "Next"))
+  (write-doc file (held (read-doc file) backlog? reason true))
+  (print what ": held (" field ": owner)")
+  (change-of (string what ": hold") [(saved-path target)] :work (unit-work target)))
+
 # `awaiting` holds a unit and `needs` a backlog item for the owner; either is lifted here.
 (defn- cmd-release [ctx args]
   (def ref (or (first (args :pos)) (die "usage: release <unit|B-…>")))
@@ -2167,15 +2530,6 @@
   (change-of (string what ": release") [(saved-path target)] :work (unit-work target)))
 
 # ---------- apply
-
-# A note's text on one line: it becomes the words of the mark, which must neither end its line early
-# nor open a heading.
-(def- blank-run (peg/compile ~(some (+ (range "\x00\x20") "\x7f"))))
-
-# A comment opener is broken too: it would hide the marks after it from sections-of and from rendered
-# Markdown.
-(defn- one-line [text]
-  (string/replace-all "<!--" "<! --" (string/trim (peg/replace-all blank-run " " text))))
 
 (defn- mark-line [d words] (string "owner (" (d :id) "): " words))
 
@@ -2201,6 +2555,11 @@
                  (when (and to (not (fm/valid-priority? to)))
                    (die (string "priority " to " is not a whole number up to six digits without a leading zero")))
                  [|(prioritised $ to) (string "priority " (or (p "from") "none") " → " (or to "none"))])
+    "hold" (let [reason (fm/some-str (one-line (p "reason")))
+                 backlog? (truthy? (target :kind))]
+             (unless reason (die "a hold directive needs a reason"))
+             (unless backlog? (need-section (target :body) "Next"))
+             [|(held $ backlog? reason false) (string "held: " reason)])
     "release" (let [field (hold-field target)]
                 [|(released $ field (release-clears-next? root target)) (string field " released")])
     "note" [|$ (one-line (p "text"))]
@@ -2294,9 +2653,26 @@
              :work (unit-work target)))
 
 (defn- cmd-record [ctx args]
-  (def [kind & words] (args :pos))
+  (def pos (args :pos))
+  (def kind (first pos))
   (def spec (or (RECORDS kind) (die (string "kind must be one of: " (string/join RECORD-KINDS ", ")))))
-  (def title (let [t (fm/jtrim (string/join (or words []) " "))] (if (empty? t) (die "a title is required") t)))
+  (when (> (length pos) 2)
+    (die (string "record takes <kind> <title>, got " (length pos)
+                 " positional arguments (quote multi-word titles, and pass a body with --body - or --body-file <path>)")))
+  (def title (let [t (fm/jtrim (or (get pos 1) ""))] (if (empty? t) (die "a title is required") t)))
+  (def importance (args "importance"))
+  (when importance
+    (unless (= kind "decision") (die (string "--importance is for decisions only, not a " kind)))
+    (unless (index-of importance IMPORTANCE-LEVELS)
+      (die (string "--importance takes " (string/join IMPORTANCE-LEVELS " or ")
+                   "; a local decision leaves it off"))))
+  (def refs (or (args "ref") @[]))
+  (when (and (not (empty? refs)) (= kind "backlog"))
+    (die "--ref is for decisions and learnings only, not a backlog item"))
+  (when (and (not (empty? (or (args "read-if") []))) (= kind "backlog"))
+    (die "--read-if is for decisions and learnings only, not a backlog item"))
+  (when (and (not (empty? (or (args "supersedes") []))) (not= kind "decision"))
+    (die (string "--supersedes is for decisions only, not a " kind)))
   (def root ((ctx :root)))
   (def id (new-ident (spec :prefix)))
   (def file (pjoin (root :dir) (spec :dir) (string id "-" (slugify title) ".md")))
@@ -2310,13 +2686,6 @@
   # --force only lets a supersede past a cornerstone; anywhere else it would pass for consent to nothing.
   (when (and (args "force") (empty? old)) (die "--force is for --supersedes of a cornerstone, and there is no --supersedes"))
   (each r old (guard-cornerstone r (args "force") "superseding it"))
-  (def importance (args "importance"))
-  (when importance
-    (unless (= kind "decision") (die (string "--importance is for decisions only, not a " kind)))
-    (unless (index-of importance IMPORTANCE-LEVELS)
-      (die (string "--importance takes " (string/join IMPORTANCE-LEVELS " or ")
-                   "; a local decision leaves it off"))))
-  (def refs (or (args "ref") @[]))
   (def front
     (case kind
       "decision" @[@["status" "accepted"] @["importance" importance] @["date" (today)] @["read_if" read-if] @["refs" refs]
@@ -2394,11 +2763,6 @@
 (defn- staged-deleted-files [top]
   (filter |(not= $ "") (string/split "\0" (try-git ["diff" "--cached" "--no-renames" "--name-only" "--diff-filter=D" "-z"] top))))
 
-# Team work dirs only, filtered before loading so hooks and trailers never read private out-of-band
-# documents or spend the command's budget on them.
-(defn- team-roots [ctx]
-  (map |(load-root $ (ctx :budget)) (filter |(not ($ :oob)) (all-roots ctx))))
-
 # Each staged file belongs to the deepest usable team .work root whose project dir contains it.
 # Out-of-band roots and refused (unparseable .dev-proc.toml) roots never own staged files.
 (defn- owning-root [roots top file]
@@ -2429,7 +2793,7 @@
     (note-history-problem root)
     (def where (shown (ctx :top) (root :dir)))
     # A .work left beside a renamed work dir is no longer read, so whatever is in it is lost from view.
-    (unless (= (root :dir) configured)
+    (unless (same-path? (root :dir) configured)
       (def old (pjoin (dirname (root :dir)) DEFAULT-WORK))
       (when (and (not= old (root :dir)) (exists? old))
         (array/push warns (string (shown (ctx :top) old) ": not read, since " CONFIG " names "
@@ -2557,6 +2921,60 @@ only where a decision sets it.`)
 (def- TRAILER-BLOCK-ADVICE
   "keep the Work: lines in the message's last paragraph, which must hold only trailers, with Co-Authored-By directly below and no blank line between")
 
+# Augments `parents` (unit-id -> parent-id) from staged deleted STATE.md files in `root` as held in
+# HEAD, so closing commits of a bound unit's descendants (including multi-level closes) resolve cleanly.
+(defn- add-deleted-parents [parents top root budget]
+  (each f (staged-deleted-files top)
+    (when-let [w (root-work-path top root f)]
+      (when (and (w :unit) (= (w :file) "STATE.md") (not (parents (w :unit))))
+        (let [[text] (git-doc (string "HEAD:" f) top budget)]
+          (when text
+            (let [[ok d] (protect (fm/parse-doc text))]
+              (when (and ok (d :fm))
+                (let [p (fm/fm-get (d :fm) "parent")]
+                  (when (and (string? p) (peg/match unit-id-peg p))
+                    (put parents (w :unit) p))))))))))
+  parents)
+
+(defn- cmd-bind [ctx args]
+  (def pos (args :pos))
+  (when (args "clear")
+    (unless (empty? pos) (die "--clear takes no unit argument"))
+    (if (clear-binding ctx)
+      (print "worktree binding cleared")
+      (print "no unit bound to this worktree"))
+    (break))
+  (when (> (length pos) 1) (die "usage: bind <unit> | bind --clear"))
+  (when (empty? pos)
+    (def binding (resolve-binding ctx))
+    (cond
+      (nil? binding) (print "no unit bound to this worktree")
+      (= (binding :state) :problem) (error (binding :problem))
+      (= (binding :state) :unknown) (print "bound: " (binding :id) " (status unknown: " (binding :why) ")")
+      (= (binding :state) :missing)
+      (print "bound: " (binding :id) " (closed or gone — run `dev-proc bind --clear` or bind an active unit)")
+      (print "bound: " (show (binding :unit))))
+    (break))
+  (def ref (first pos))
+  (def desc ((ctx :root-desc)))
+  (when (desc :oob)
+    (die (string "cannot bind a unit from an out-of-band root (" (shown (ctx :top) (desc :dir))
+                 "): worktree bindings are for team roots only, so private ids never reach a commit trailer")))
+  (def real-dir (real-path (desc :dir)))
+  (def team-match (and real-dir
+                       (find |(and (not ($ :oob)) (not ($ :refused)) (same-path? ($ :dir) (desc :dir)))
+                             (all-roots ctx))))
+  (unless team-match
+    (die (string "cannot bind from " (shown (ctx :top) (desc :dir))
+                 ": not a team work dir of this repo (worktree bindings accept active units of a team root only)")))
+  (def root ((ctx :root)))
+  (def u (find-unit-to-change root ref))
+  (unless (active-unit? u)
+    (die (string (show u) " cannot be bound: " (string/join (u :problems) "; "))))
+  (def prev (let [b (read-binding ctx)] (when (and b (b :id) (not= (b :id) (u :id))) (b :id))))
+  (write-binding ctx (u :id))
+  (print "bound worktree to " (show u) (if prev (string " (replaced " prev ")") "")))
+
 (defn- cmd-check-msg [ctx args]
   (def file (or (first (args :pos)) (die "usage: check-msg <commit-msg-file>")))
   (def path (resolve (ctx :cwd) file))
@@ -2566,9 +2984,27 @@ only where a decision sets it.`)
   (def roots (team-roots ctx))
   (def active (some |(not (empty? ($ :units))) (touched-roots roots (ctx :top) (staged-files (ctx :top)))))
   (def trailers (work-trailers msg))
+  (def binding (resolve-binding ctx roots))
   (def out @[])
-  (when (and active (empty? trailers))
+  (cond
+    (and binding (= (binding :state) :active))
+    (let [bu (binding :unit)
+          br (binding :root)
+          parents (add-live-parents @{} br)
+          matched (and (not (empty? trailers))
+                       (or (some |(ancestor-matches? parents (bu :id) $) trailers)
+                           (do (add-deleted-parents parents (ctx :top) br (ctx :budget))
+                               (some |(ancestor-matches? parents (bu :id) $) trailers))))]
+      (unless matched
+        (array/push out (string "no \"Work:\" trailer names bound unit " (show bu) " or a descendant of it"))))
+    (and active (empty? trailers))
     (array/push out "no \"Work: U-…\" trailer, but staged changes fall under active units"))
+  (when (and binding (= (binding :state) :missing) (not (index-of (binding :id) trailers)))
+    (print "warn  worktree is bound to " (binding :id) ", which is closed or gone — run `dev-proc bind --clear` or bind an active unit"))
+  (when (and binding (= (binding :state) :unknown) (not (index-of (binding :id) trailers)))
+    (print "warn  worktree is bound to " (binding :id) ", but " (binding :why)))
+  (when (and binding (= (binding :state) :problem))
+    (print "warn  " (binding :problem)))
   (each t trailers
     (unless (peg/match unit-id-peg t)
       (array/push out (string "trailer \"Work: " t "\" is not a unit id (U-<16 base32 chars>)"))))
@@ -2596,6 +3032,13 @@ only where a decision sets it.`)
         "note" true
         "phase" (= (fm/fm-get fm "phase") (p "to"))
         "priority" (= (fm-string fm "priority") (p "to"))
+        "hold" (if (string/has-prefix? "U-" (d :on))
+                 (let [since (fm-scalar fm "awaiting_since")
+                       [first-line _] (next-parts body)]
+                   (and (= "owner" (fm-string fm "awaiting"))
+                        (string? since) (valid-iso-date? since)
+                        (= first-line (hold-line-of (one-line (p "reason"))))))
+                 (= "owner" (fm-string fm "needs")))
         "release" (if (string/has-prefix? "U-" (d :on))
                     (and (nil? (fm/fm-get fm "awaiting")) (nil? (fm/fm-get fm "awaiting_since")))
                     (not= "owner" (fm-string fm "needs")))
@@ -2679,12 +3122,22 @@ only where a decision sets it.`)
                id (w :unit)
                rk (index-of (w :type) TYPES)]
       (unless (find |(= ($ 0) id) found) (array/push found [id rk (length found)]))))
-  # Most specific unit first, ties in staged order.
-  (each [id] (sorted found (fn [a b] (or (> (a 1) (b 1)) (and (= (a 1) (b 1)) (< (a 2) (b 2))))))
-    (print "Work: " id))
+  # Most specific staged unit first, ties in staged order.
+  (def ordered (map |($ 0) (sorted found (fn [a b] (or (> (a 1) (b 1)) (and (= (a 1) (b 1)) (< (a 2) (b 2))))))))
+  (def binding (resolve-binding ctx roots))
+  (def emitted (array ;ordered))
+  (when binding
+    (case (binding :state)
+      :active (unless (index-of (binding :id) emitted) (array/push emitted (binding :id)))
+      :missing (unless (index-of (binding :id) emitted)
+                 (eprint "warn  worktree is bound to " (binding :id) ", which is closed or gone — run `dev-proc bind --clear` or bind an active unit"))
+      :unknown (unless (index-of (binding :id) emitted)
+                 (eprint "warn  worktree is bound to " (binding :id) ", but " (binding :why)))
+      :problem (eprint "warn  " (binding :problem))))
+  (each id emitted (print "Work: " id))
   (each id (staged-directives ctx args roots staged) (print "Directive: " id))
-  (unless (empty? found) (eprint "note  " TRAILER-BLOCK-ADVICE))
-  (when (and (empty? found) (some |(not (empty? ($ :units))) (touched-roots roots top staged)))
+  (unless (empty? emitted) (eprint "note  " TRAILER-BLOCK-ADVICE))
+  (when (and (empty? emitted) (some |(not (empty? ($ :units))) (touched-roots roots top staged)))
     (eprint "note  staged changes fall under active units, but no unit file is staged — pass --trailer \"Work: U-…\" for the unit this commit advances")))
 
 # The files in the root's closed/ that are the unit or record `id`. A root with history may hold some
@@ -2743,14 +3196,19 @@ only where a decision sets it.`)
     (print "documents holding its mark:\n" (string/join (map |(string "  " (shown top $)) marks) "\n"))))
 
 (def LOG-HELP
-  `usage: log <unit> [--since <date>] [--limit <n>] [--json]
+  `usage: log <unit> [--since <date> | --since-state] [--limit <n>] [--json]
 
 Commits advancing a single unit (direct commits only, reachable from HEAD), newest first.
 <unit> is an active unit's label or id (U-…), or a closed unit's id (U-…). Finds commits carrying
 a Work: <id> trailer and commits touching the unit's folder (across rescopes and merged branches;
 merge commits count on the path pass when a unit file differs from every parent under git's
 combined diff, such as conflict resolutions or two-sided same-file merges, while one-sided merges
-do not), deduplicated by commit sha before applying --limit. --since takes what git log --since takes.`)
+do not), deduplicated by commit sha before applying --limit. --since takes what git log --since takes.
+
+With --since-state (advisory audit, cannot be combined with --since), reports only commits
+carrying a Work: <id> trailer since the unit's STATE.md last changed, with their dates. Reports
+no-history and incomplete-history (shallow/grafted history or read budget exceeded) as outcomes
+of their own and exits 0.`)
 
 (def- positive-int-peg (peg/compile ~(* (range "19") (any :d) -1)))
 (def- oid-peg (peg/compile ~(* (+ (64 (+ (range "09") (range "af")))
@@ -2776,11 +3234,404 @@ do not), deduplicated by commit sha before applying --limit. --since takes what 
     (die (string "no active unit \"" (jstr ref) "\" in " (root :dir) "; use a unit id (U-…) for closed units"))
     (die (string "log takes an active unit label or unit id (U-…); got \"" (jstr ref) "\""))))
 
+# Whether repo-relative path `f` is a live STATE.md for unit `id` (across rescopes, excluding closed/).
+(defn- state-md-for? [f id]
+  (def segs (string/split "/" f))
+  (var hit false)
+  (for i 0 (- (length segs) 2)
+    (when (and (not hit)
+               (not (and (> i 0) (= (segs (- i 1)) CLOSED)))
+               (index-of (segs i) TYPES))
+      (when-let [m (peg/match unit-dir-peg (segs (+ i 1)))]
+        (when (and (= (m 0) id)
+                   (= (- (length segs) (+ i 2)) 1)
+                   (= (segs (+ i 2)) "STATE.md"))
+          (set hit true)))))
+  hit)
+
+(defn- commit-json [c]
+  (jobj "sha" (c :sha) "short" (c :short) "date" (c :date) "subject" (c :subject)))
+
+(defn- sort-commits! [commits]
+  (sort commits
+        (fn [a b]
+          (cond
+            (not= (a :ct) (b :ct)) (> (a :ct) (b :ct))
+            (not= (a :at) (b :at)) (> (a :at) (b :at))
+            (< (a :sha) (b :sha))))))
+
+# Reads a git boundary file (`shallow` or `info/grafts`) under `budget`.
+# Returns [:missing nil], [:incomplete reason], or [:ok @{oid true …}].
+(defn- parse-oid-file [path budget what grafts?]
+  (def why (refusal path :file (budget :left)))
+  (cond
+    (= why NO-FILE) [:missing nil]
+    why [:incomplete (string what " could not be read: " why)]
+    (let [[ok text] (protect (read-doc path budget))]
+      (if (not ok)
+        [:incomplete (string what " could not be read: " text)]
+        (do
+          (def oids @{})
+          (var bad nil)
+          (each raw (string/split "\n" text)
+            (unless bad
+              (def line (fm/jtrim raw))
+              (unless (or (empty? line) (and grafts? (string/has-prefix? "#" line)))
+                (def toks (if grafts?
+                            (filter |(not (empty? $)) (string/split " " (string/replace-all "\t" " " line)))
+                            [line]))
+                (if (and (not (empty? toks)) (all |(peg/match oid-peg $) toks))
+                  (put oids (first toks) true)
+                  (set bad (string what " is malformed"))))))
+          (if bad [:incomplete bad] [:ok oids]))))))
+
+# Git pathspecs for a unit's live STATE.md across all unit types (survives rescopes).
+(defn- state-pathspecs [id]
+  (map |(string ":(glob)**/" $ "/" id "-*/STATE.md") TYPES))
+
+# Inspects shallow and info/grafts metadata of `top` under `budget`. Validates boundary files
+# before asking git to interpret them so malformed/unreadable shallow metadata yields an advisory
+# incomplete-history outcome rather than a hard git failure.
+# Returns {:incomplete reason-or-nil :shallow? bool :shallow set :grafts set}.
+(defn- history-boundaries [top budget clean]
+  # Locate the shallow file without asking git to parse it; GIT_SHALLOW_FILE overrides .git/shallow
+  # when clean is false (when clean is true, GIT_SHALLOW_FILE is stripped by clean-env).
+  (def env-shallow (when (not clean) (fm/some-str (os/getenv "GIT_SHALLOW_FILE"))))
+  (def shallow-path
+    (if env-shallow
+      (resolve top (fm/jtrim env-shallow))
+      (let [[sp-c sp-o sp-over]
+            (run-git-budgeted ["rev-parse" "--path-format=absolute" "--git-path" "shallow"] top budget nil clean)]
+        (when sp-over (break {:incomplete "history read budget exceeded"}))
+        (unless (= sp-c 0) (break {:incomplete "shallow repository: could not locate shallow boundary"}))
+        (fm/jtrim sp-o))))
+  (var shallow @{})
+  (var shallow? false)
+  (let [[st val] (parse-oid-file shallow-path budget "shallow repository: shallow boundary" false)]
+    (cond
+      (= st :incomplete) (break {:incomplete val})
+      (= st :ok) (do (set shallow val) (set shallow? (not (empty? val))))))
+  # Locate and validate info/grafts (git rev-parse --git-path info/grafts honors GIT_GRAFT_FILE).
+  (def [gp-c gp-o gp-over] (run-git-budgeted ["rev-parse" "--path-format=absolute" "--git-path" "info/grafts"] top budget nil clean))
+  (when gp-over (break {:incomplete "history read budget exceeded"}))
+  (var grafts @{})
+  (when (= gp-c 0)
+    (def [st val] (parse-oid-file (fm/jtrim gp-o) budget "grafted history: info/grafts" true))
+    (cond
+      (= st :incomplete) (break {:incomplete val})
+      (= st :ok) (set grafts val)))
+  # Belt-and-suspenders check via git itself (catches shallow metadata from alternates/config).
+  (def [sh-c sh-o sh-over sh-err] (run-git-budgeted ["rev-parse" "--is-shallow-repository"] top budget nil clean))
+  (when sh-over (break {:incomplete "history read budget exceeded"}))
+  (when (not= sh-c 0)
+    (break {:incomplete (string "shallow repository: "
+                                (dirs/escape (or (fm/some-str (fm/jtrim sh-err)) "shallow metadata could not be read")))}))
+  (when (= (fm/jtrim sh-o) "true")
+    (when (empty? shallow) (break {:incomplete "shallow repository: shallow boundary is missing or empty"}))
+    (set shallow? true))
+  {:incomplete nil :shallow? shallow? :shallow shallow :grafts grafts})
+
+# Scans commits touching `id`'s live STATE.md. With `full-history?` false, git's default TREESAME
+# simplification drops discarded merge sides (such as `-s ours`) while following surviving state
+# edits; with `full-history?` true, finds closed-on-branch deletions when HEAD has no STATE.md.
+# Returns [by-sha shas over?].
+(defn- scan-state-log [top budget clean id full-history?]
+  (def argv ["--no-literal-pathspecs" "log" "--no-show-signature"
+             ;(if full-history? ["--full-history"] [])
+             "--diff-merges=combined" "--no-renames" "-z" "--date=short" "--name-only"
+             "--format=format:/%H%x00%h%x00%ad%x00%ct%x00%at%x00%s%x00%P%x00"
+             "HEAD" "--" ;(state-pathspecs id)])
+  (def [code out over] (run-git-budgeted argv top budget nil clean))
+  (when over (break [nil nil true]))
+  (unless (= code 0) (die (string "git log failed for " id)))
+  (def state-by-sha @{})
+  (def state-shas @[])
+  (when (not (empty? out))
+    (def parts (string/split "\0" out))
+    (var j 0)
+    (while (< j (length parts))
+      (if (= (parts j) "")
+        (++ j)
+        (do
+          (def rsha (parts j))
+          (unless (and (string/has-prefix? "/" rsha)
+                       (peg/match oid-peg (string/slice rsha 1))
+                       (<= (+ j 7) (length parts)))
+            (error (string "unexpected git log output while reading STATE.md history for " id)))
+          (def [_ short date ct at subject parents] (slice parts j (+ j 7)))
+          (def sha (string/slice rsha 1))
+          (def merge? (truthy? (string/find " " parents)))
+          (+= j 7)
+          (var hit false)
+          (var first-file true)
+          (while (and (< j (length parts)) (not (string/has-prefix? "/" (parts j))))
+            (def raw (parts j))
+            (unless (= raw "")
+              (def f (if (and first-file (not merge?) (string/has-prefix? "\n" raw))
+                       (string/slice raw 1)
+                       raw))
+              (when (state-md-for? f id) (set hit true))
+              (set first-file false))
+            (++ j))
+          (when (and hit (nil? (state-by-sha sha)))
+            (put state-by-sha sha @{:sha sha :short short :date date
+                                    :ct (or (scan-number ct) 0) :at (or (scan-number at) 0)
+                                    :subject subject})
+            (array/push state-shas sha))))))
+  [state-by-sha state-shas false])
+
+# Whether commit `sha` has any live STATE.md for `id` in its tree. Returns [present? over?].
+(defn- state-present-at? [top budget clean id sha]
+  (def [ec eo eover] (run-git-budgeted ["hash-object" "-t" "tree" "--stdin"] top budget nil clean))
+  (when eover (break [false true]))
+  (unless (= ec 0) (die (string "git hash-object failed for " id)))
+  (def empty-tree (fm/jtrim eo))
+  (def [code out over]
+    (run-git-budgeted ["--no-literal-pathspecs" "diff-tree" "-r" "--no-renames" "-z" "--name-only"
+                       empty-tree sha "--" ;(state-pathspecs id)]
+                      top budget nil clean))
+  (when over (break [false true]))
+  (unless (= code 0) (die (string "git diff-tree failed for " id)))
+  (def present (truthy? (some |(and (not= $ "") (state-md-for? $ id)) (string/split "\0" out))))
+  [present false])
+
+# Reduces `shas` to its maximal (mutually independent) commits via `git merge-base --independent`,
+# folding in chunks so argv never approaches OS ARG_MAX. Returns [frontier over? err-msg].
+(defn- independent-commits [shas top budget clean]
+  (when (<= (length shas) 1) (break [shas false nil]))
+  (var acc @[])
+  (var i 0)
+  (var failed nil)
+  (var over false)
+  (while (and (< i (length shas)) (not failed) (not over))
+    (def take (min (- 64 (length acc)) (- (length shas) i)))
+    (def step (if (> take 0) take 1))
+    (def batch [;acc ;(slice shas i (+ i step))])
+    (+= i step)
+    (def [code out o err] (run-git-budgeted ["merge-base" "--independent" ;batch] top budget nil clean))
+    (cond
+      o (set over true)
+      (not= code 0) (set failed (string "git merge-base --independent failed"
+                                        (if (fm/some-str (fm/jtrim err)) (string ": " (dirs/escape (fm/jtrim err))) "")))
+      (do
+        (set acc @[])
+        (each line (string/split "\n" (fm/jtrim out))
+          (when (not (empty? line))
+            (unless (peg/match oid-peg line)
+              (set failed "unexpected commit oid from git merge-base --independent"))
+            (array/push acc line))))))
+  (cond
+    over [nil true nil]
+    failed [nil false failed]
+    [acc false nil]))
+
+(defn- emit-since-state [json? id status reason state-commits commits total]
+  (if json?
+    (print-json (jobj "unit" id
+                      "status" status
+                      "reason" (or reason :null)
+                      "state_commit" (if (empty? state-commits) :null (commit-json (first state-commits)))
+                      "state_commits" (map commit-json state-commits)
+                      "total" total
+                      "commits" (map commit-json commits)))
+    (case status
+      "no-history"
+      (print "no history for " id ": " reason)
+      "incomplete-history"
+      (print "incomplete history for " id ": " reason)
+      "ok"
+      (let [where (string/join (map |(string ($ :short) " (" ($ :date) ")") state-commits) ", ")]
+        (if (= total 0)
+          (print "no Work: commits for " id " since STATE.md last changed in " where)
+          (do
+            (def shown-note (if (< (length commits) total) (string " (showing " (length commits) ")") ""))
+            (print total " Work: commit(s) for " id " since STATE.md last changed in " where shown-note ":")
+            (each c commits
+              (print "  " (c :short) "  " (c :date) "  " (dirs/escape (c :subject))))))))))
+
+(defn- cmd-log-since-state [ctx id limit json? top clean]
+  (def budget (ctx :budget))
+  (def bounds (history-boundaries top budget clean))
+  (when (bounds :incomplete)
+    (emit-since-state json? id "incomplete-history" (bounds :incomplete) [] [] 0)
+    (break))
+  (def shallow? (bounds :shallow?))
+  (def shallow (bounds :shallow))
+  (def grafts (bounds :grafts))
+
+  # Narrow boundary metadata to what actually reaches HEAD so unrelated shallow refs or grafts on
+  # other branches do not make complete HEAD history appear incomplete. When >64 grafts exist,
+  # conservatively report incomplete-history rather than spawning unbounded ancestry checks.
+  (var head-shallow? false)
+  (when shallow?
+    (def [rc ro rover] (run-git-budgeted ["rev-list" "--max-parents=0" "HEAD"] top budget nil clean))
+    (when rover
+      (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (break))
+    (unless (= rc 0) (die (string "git rev-list failed for " id)))
+    (set head-shallow? (truthy? (some |(shallow $) (filter |(not (empty? $)) (string/split "\n" (fm/jtrim ro)))))))
+
+  (def live-grafts @{})
+  (when (not (empty? grafts))
+    (when (> (length grafts) 64)
+      (emit-since-state json? id "incomplete-history"
+                        "grafted history: more than 64 entries in info/grafts (conservative limit)" [] [] 0)
+      (break))
+    (var budget-hit false)
+    (eachk g grafts
+      (unless budget-hit
+        (def [mc _ mover] (run-git-budgeted ["merge-base" "--is-ancestor" g "HEAD"] top budget nil clean))
+        (cond
+          mover (set budget-hit true)
+          (= mc 0) (put live-grafts g true))))
+    (when budget-hit
+      (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (break)))
+
+  (def constrained? (or head-shallow? (not (empty? live-grafts))))
+
+  # Pass 1: find surviving STATE.md changes reachable from HEAD using git's TREESAME simplification
+  # (so branch STATE.md edits discarded by `-s ours` or conflict resolutions do not reset lag).
+  (var [state-by-sha state-shas over1] (scan-state-log top budget clean id false))
+  (when over1
+    (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+    (break))
+
+  # If default simplification found none, STATE.md is absent at HEAD: check --full-history for a
+  # unit created and closed on a merged side branch, keeping only frontier commits that match HEAD
+  # (STATE.md absent, i.e. an actual close rather than a creation discarded by `-s ours`).
+  (var frontier nil)
+  (when (empty? state-shas)
+    (def [full-by-sha full-shas over-full] (scan-state-log top budget clean id true))
+    (when over-full
+      (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (break))
+    (unless (empty? full-shas)
+      (def [cand f-over f-err] (independent-commits full-shas top budget clean))
+      (when f-over
+        (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+        (break))
+      (when f-err (die f-err))
+      (when (and constrained? (some |(or (shallow $) (live-grafts $)) cand))
+        (emit-since-state json? id "incomplete-history"
+                          "last STATE.md commit lies on a shallow or grafted boundary" [] [] 0)
+        (break))
+      (def surviving @[])
+      (var ls-over false)
+      (each sha cand
+        (unless ls-over
+          (def [present? o] (state-present-at? top budget clean id sha))
+          (if o
+            (set ls-over true)
+            (unless present? (array/push surviving sha)))))
+      (when ls-over
+        (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+        (break))
+      (unless (empty? surviving)
+        (set state-by-sha full-by-sha)
+        (set state-shas surviving)
+        (set frontier surviving))))
+
+  # No surviving STATE.md commit reachable from HEAD: incomplete-history if HEAD is shallow/grafted,
+  # else no-history (STATE.md was never committed in HEAD's surviving lineage).
+  (when (empty? state-shas)
+    (cond
+      head-shallow?
+      (emit-since-state json? id "incomplete-history"
+                        "shallow repository: STATE.md history may lie beyond the shallow boundary" [] [] 0)
+      (not (empty? live-grafts))
+      (emit-since-state json? id "incomplete-history"
+                        "grafted history: STATE.md history may be affected by info/grafts" [] [] 0)
+      (emit-since-state json? id "no-history"
+                        "STATE.md has not been committed in history reachable from HEAD" [] [] 0))
+    (break))
+
+  # Compute maximal STATE.md frontier so ancestors of newer STATE.md commits are excluded.
+  (unless frontier
+    (def [fr f-over f-err] (independent-commits state-shas top budget clean))
+    (when f-over
+      (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (break))
+    (when f-err (die f-err))
+    (set frontier fr))
+
+  # In a shallow or grafted repo affecting HEAD, verify the frontier itself is not on a boundary
+  # and every commit in HEAD --not <frontier> lies strictly above the frontier with no boundary.
+  (when constrained?
+    (when (some |(or (shallow $) (live-grafts $)) frontier)
+      (emit-since-state json? id "incomplete-history"
+                        "last STATE.md commit lies on a shallow or grafted boundary" [] [] 0)
+      (break))
+    (def [mc mo mover] (run-git-budgeted ["rev-list" "--max-parents=0" "HEAD" "--not" ;frontier "--"] top budget nil clean))
+    (when mover
+      (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (break))
+    (unless (= mc 0) (die (string "git rev-list failed for " id)))
+    (when (not (empty? (fm/jtrim mo)))
+      (emit-since-state json? id "incomplete-history"
+                        "history since STATE.md reaches a shallow or root boundary" [] [] 0)
+      (break))
+    (def [bc bo bover] (run-git-budgeted ["rev-list" "--boundary" "HEAD" "--not" ;frontier "--"] top budget nil clean))
+    (when bover
+      (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (break))
+    (unless (= bc 0) (die (string "git rev-list failed for " id)))
+    (def fset @{})
+    (each s frontier (put fset s true))
+    (var bad-reason nil)
+    (each raw (string/split "\n" (fm/jtrim bo))
+      (unless (or bad-reason (empty? raw))
+        (if (string/has-prefix? "-" raw)
+          (unless (fset (string/slice raw 1))
+            (set bad-reason "history since STATE.md branches below the last STATE.md commit in a shallow or grafted repository"))
+          (when (or (shallow raw) (live-grafts raw))
+            (set bad-reason "history since STATE.md includes a shallow or grafted boundary commit")))))
+    (when bad-reason
+      (emit-since-state json? id "incomplete-history" bad-reason [] [] 0)
+      (break)))
+
+  (def state-commits (map |(state-by-sha $) frontier))
+  (sort-commits! state-commits)
+
+  # Pass 2: Work: <id> commits strictly after the STATE.md frontier (HEAD --not <frontier>).
+  (def [c2 out2 over2]
+    (run-git-budgeted ["log" "--no-show-signature" "--no-patch" "-z" "--date=short" "-F" (string "--grep=" id)
+                       "--format=tformat:%H%x00%h%x00%ad%x00%ct%x00%at%x00%s%x00%B"
+                       "HEAD" "--not" ;frontier "--"]
+                      top budget nil clean))
+  (when over2
+    (emit-since-state json? id "incomplete-history" "history read budget exceeded" [] [] 0)
+    (break))
+  (unless (= c2 0) (die (string "git log failed for " id)))
+  (def by-sha @{})
+  (when (not (empty? out2))
+    (def parts2 (string/split "\0" out2))
+    (unless (and (= 1 (% (length parts2) 7)) (= "" (last parts2)))
+      (error (string "unexpected git log output while reading commits naming " id)))
+    (var i 0)
+    (while (<= (+ i 7) (length parts2))
+      (def [sha short date ct at subject body] (slice parts2 i (+ i 7)))
+      (+= i 7)
+      (unless (peg/match oid-peg sha)
+        (error (string "unexpected commit oid in git log output for " id)))
+      (when (and (index-of id (work-trailers body)) (nil? (by-sha sha)))
+        (put by-sha sha @{:sha sha :short short :date date
+                          :ct (or (scan-number ct) 0) :at (or (scan-number at) 0)
+                          :subject subject}))))
+  (def commits (values by-sha))
+  (sort-commits! commits)
+  (def total (length commits))
+  (def shown-commits (if (and limit (> total limit)) (slice commits 0 limit) commits))
+  (emit-since-state json? id "ok" nil state-commits shown-commits total))
+
 (defn- cmd-log [ctx args]
   (when (or (empty? (args :pos)) (> (length (args :pos)) 1))
-    (die "usage: log <unit> [--since <date>] [--limit <n>] [--json]"))
+    (die "usage: log <unit> [--since <date> | --since-state] [--limit <n>] [--json]"))
   (def ref (first (args :pos)))
   (def limit (parse-limit (args "limit")))
+  (def since-state (args "since-state"))
+  (when (and since-state (not (nil? (args "since"))))
+    (die "--since and --since-state cannot be used together"))
   (def since
     (when (not (nil? (args "since")))
       (or (fm/some-str (fm/jtrim (args "since")))
@@ -2789,29 +3640,48 @@ do not), deduplicated by commit sha before applying --limit. --since takes what 
   (def id (resolve-log-unit root ref))
   (def htop (history-top (root :dir)))
   (unless htop
-    (if (args "json")
-      (print-json @[])
-      (print "no git history for " id " (work dir has no git history)"))
+    (if since-state
+      (emit-since-state (args "json") id "no-history" "work dir has no git history" [] [] 0)
+      (if (args "json")
+        (print-json @[])
+        (print "no git history for " id " (work dir has no git history)")))
     (break))
   # Always query the root's actual history repo (including nested repos under the current checkout);
   # strip GIT_DIR/etc. whenever it differs from the invocation repo so hook env cannot hijack it.
   (def same-repo (and (ctx :git) (= (real-path htop) (real-path (ctx :top)))))
   (def top (if same-repo (ctx :top) htop))
   (def clean (not same-repo))
+  (def budget (ctx :budget))
   # Unborn HEAD (freshly initialised repo with no commits yet) is empty history, not a failure.
-  (def [born-code _ _ born-err] (run-git ["rev-parse" "--verify" "--quiet" "HEAD"] top nil clean))
+  (def [born-code _ born-over born-err]
+    (run-git-budgeted ["rev-parse" "--verify" "--quiet" "HEAD"] top budget nil clean))
+  (when born-over
+    (if since-state
+      (emit-since-state (args "json") id "incomplete-history" "history read budget exceeded" [] [] 0)
+      (error (string "checking HEAD is " OVER-BUDGET)))
+    (break))
   (when (not= born-code 0)
-    (def [sym-code] (run-git ["symbolic-ref" "--quiet" "HEAD"] top nil clean))
+    (def [sym-code _ sym-over]
+      (run-git-budgeted ["symbolic-ref" "--quiet" "HEAD"] top budget nil clean))
+    (when sym-over
+      (if since-state
+        (emit-since-state (args "json") id "incomplete-history" "history read budget exceeded" [] [] 0)
+        (error (string "checking HEAD is " OVER-BUDGET)))
+      (break))
     (if (= sym-code 0)
       (do
-        (if (args "json")
-          (print-json @[])
-          (print "no commits for " id (if since (string " since " (dirs/escape since)) "")))
+        (if since-state
+          (emit-since-state (args "json") id "no-history" "repository has no commits yet" [] [] 0)
+          (if (args "json")
+            (print-json @[])
+            (print "no commits for " id (if since (string " since " (dirs/escape since)) ""))))
         (break))
       (die (string "cannot read HEAD in " (dirs/escape top)
                    (if (fm/some-str (fm/jtrim born-err)) (string ": " (dirs/escape (fm/jtrim born-err))) "")))))
 
-  (def budget (ctx :budget))
+  (when since-state
+    (break (cmd-log-since-state ctx id limit (args "json") top clean)))
+
   (def since-args (if since [(string "--since=" since)] []))
   (def by-sha @{})
   (defn record-commit [sha short date ct at subject reason]
@@ -2849,7 +3719,7 @@ do not), deduplicated by commit sha before applying --limit. --since takes what 
   # Each commit header starts with "/<oid>" (a repo-relative git path can never start with "/"), so
   # normal diffs (leading "\n" before first path) and combined merge diffs (leading "\0") frame cleanly.
   (def [c2 out2]
-    (git-listing ["log" "--no-show-signature" "--full-history" "--diff-merges=combined" "--no-renames"
+    (git-listing ["--no-literal-pathspecs" "log" "--no-show-signature" "--full-history" "--diff-merges=combined" "--no-renames"
                   "-z" "--date=short" "--name-only"
                   "--format=format:/%H%x00%h%x00%ad%x00%ct%x00%at%x00%s%x00%P%x00"
                   ;since-args "HEAD" "--" (string ":(glob)**/" id "-*/**")]
@@ -3127,7 +3997,11 @@ alone, so uncommitted work is left out (status shows it).`)
                                            --execute then passes the gate of "phase <unit> execute" (the unit is
                                            kept and the exit is nonzero when owner or criteria are missing);
                                            --id prints only the id, --json one object
-  phase <unit> <phase>      [--force]      move a unit (forward moves are gated)
+  phase <unit> <phase> [--force --reason "…"] [--scrap]
+                                           move a unit (forward moves are gated; --force requires --reason,
+                                           recorded in the save commit, ## Notes without history, or printed
+                                           for the commit message; moving into finalize warns on stderr when
+                                           ## Evidence is empty or template text unless --scrap is passed)
   note <unit> <next|evidence|harvest> "text"
                                            next replaces that section (a unit with open children has none);
                                            evidence and harvest append one line (harvest "backlog: …" becomes
@@ -3140,6 +4014,9 @@ alone, so uncommitted work is left out (status shows it).`)
                                            a cornerstone is the owner's call
   drop <B-…>                               delete a backlog item as close deletes a unit (moved to closed/
                                            where the work dir has no git history)
+  hold <unit|B-…> "reason"                 park a unit (awaiting: owner, awaiting_since, reason first in Next)
+                                           or a backlog item (needs: owner, reason noted); re-holding keeps
+                                           the unit's awaiting_since
   release <unit|B-…>                       lift a unit's awaiting (and awaiting_since) or a backlog item's needs
   rescope <unit> [--type t] [--name n] [--parent <unit>|none]
   close <unit> [--scrap --decision D-…]   delete a finalized unit's docs; a work dir with no git history
@@ -3150,10 +4027,13 @@ alone, so uncommitted work is left out (status shows it).`)
                                            on disk (commit first), and fail when git refuses the repo
   record <decision|learning|backlog> <title> [--read-if "…"]… [--ref [repo:]path#symbol]… [--supersedes D-…[,D-…]]…
       [--importance cornerstone|structural] [--force] [--id|--json] [body]
-                                           --importance is for decisions (left off, one is local);
-                                           superseding a cornerstone needs --force, as importance does,
-                                           and --force without --supersedes is refused. The replacement
-                                           does not inherit the rank: it is local unless --importance says
+                                           takes exactly <kind> and a single <title> (pass body text via
+                                           --body - or --body-file); --read-if and --ref are for decisions
+                                           and learnings only; --importance and --supersedes are for decisions
+                                           only (without --importance, a decision is local); superseding a
+                                           cornerstone needs --force, as importance does, and --force without
+                                           --supersedes is refused. The replacement does not inherit the rank:
+                                           it is local unless --importance says
   [body] = --body-file <path> | --body -   (stdin). Markdown of "## Heading" blocks; each replaces the
            template section of that name, an unknown heading is an error naming the valid ones.
   save [<unit|record>…] [--message "…"]    commit hand edits in a root dev-proc saves (below): the units and
@@ -3164,14 +4044,22 @@ alone, so uncommitted work is left out (status shows it).`)
                                            A line of it that reads as Work:, Supersedes:, Decision:,
                                            Directive: or --- is a usage error
   check [--staged]                         lint every .work/ root in the repo
-  check-msg <file>                         lint a commit message's Work: trailer, and warn when
+  bind [<unit> | --clear]                  bind this worktree only to an active team unit (stored in this
+                                           worktree's git dir, never repo-wide git config), show the current
+                                           binding with no argument, or remove it with --clear. Refuses
+                                           out-of-band roots and closed units
+  check-msg <file>                         lint a commit message's Work: trailer (including against the
+                                           worktree's bound unit or its descendants), and warn when
                                            git's trailer parser (interpret-trailers) does not return it
-  trailers                                 print Work: lines for the units whose files are staged, most specific
-                                           first, and Directive: lines for applied directives whose marked change
-                                           is staged
-  log <unit> [--since <date>] [--limit <n>] [--json]
+  trailers                                 print Work: lines for the units whose files are staged (most
+                                           specific first), plus this worktree's active bound unit if
+                                           different or if no unit files are staged, and Directive: lines for
+                                           applied directives whose marked change is staged
+  log <unit> [--since <date> | --since-state] [--limit <n>] [--json]
                                            commits advancing a unit (Work: trailer or unit folder) reachable from
-                                           HEAD, newest first; accepts active labels/ids or closed U-… ids
+                                           HEAD, newest first; accepts active labels/ids or closed U-… ids.
+                                           --since-state is an advisory audit of Work: commits since STATE.md
+                                           last changed (reports no-history and incomplete-history outcomes)
   dig <U-…|D-…|L-…|B-…|O-…>                show deleted docs from git history and closed/; for a directive, the commits
                                            with its Directive: trailer and the documents holding its mark
   report [<range>] [--since <date>] [--json]
@@ -3270,7 +4158,7 @@ alone, so uncommitted work is left out (status shows it).`)
    "new" {:run cmd-new :flags ["parent" "owner" "from" "with" "criterion" "purpose" "execute" "id" "json" "body" "body-file"]
           :mutates true :args [TYPES]
           :summary "create a unit"}
-   "phase" {:run cmd-phase :flags ["force"] :mutates true :args [:unit PHASES]
+   "phase" {:run cmd-phase :flags ["force" "reason" "scrap"] :mutates true :args [:unit PHASES]
             :summary "move a unit to another phase"}
    "rescope" {:run cmd-rescope :flags ["type" "name" "parent"] :mutates true :args [:unit]
               :flag-kinds {"parent" :unit-or-none}
@@ -3284,6 +4172,8 @@ alone, so uncommitted work is left out (status shows it).`)
            :summary "commit hand edits in a root dev-proc saves"}
    "check" {:run cmd-check :flags ["staged" "hook"] :args []
             :summary "lint every work dir in the repo"}
+   "bind" {:run cmd-bind :flags ["clear"] :args [:unit]
+           :summary "bind this worktree to an active team unit (or --clear)"}
    "check-msg" {:run cmd-check-msg :flags [] :args [:path]
                 :summary "lint a commit message's trailers"}
    "trailers" {:run cmd-trailers :flags [] :args []
@@ -3296,9 +4186,11 @@ alone, so uncommitted work is left out (status shows it).`)
                  :summary "set or clear a decision's importance"}
    "drop" {:run cmd-drop :flags [] :mutates true :args [:backlog]
            :summary "delete a backlog item"}
+   "hold" {:run cmd-hold :flags [] :mutates true :args [:unit-or-backlog]
+           :summary "park a unit or backlog item for the owner"}
    "release" {:run cmd-release :flags [] :mutates true :args [:unit-or-backlog]
               :summary "lift a unit's awaiting or a backlog item's needs"}
-   "log" {:run cmd-log :flags ["since" "limit" "json"] :help LOG-HELP :args [:unit]
+   "log" {:run cmd-log :flags ["since" "since-state" "limit" "json"] :help LOG-HELP :args [:unit]
           :summary "commits advancing a unit, from git history"}
    "dig" {:run cmd-dig :flags [] :args [:any-id]
           :summary "show the history of a deleted document"}
@@ -3313,7 +4205,8 @@ alone, so uncommitted work is left out (status shows it).`)
 # keyword naming where they come from (see ID-KINDS and complete-values), or left out for free text.
 (def FLAGS
   {"id" BOOLEAN "execute" BOOLEAN "json" BOOLEAN "scrap" BOOLEAN "staged" BOOLEAN "hook" BOOLEAN
-   "force" BOOLEAN "help" BOOLEAN "backlog" BOOLEAN "detail" BOOLEAN "all" BOOLEAN
+   "force" BOOLEAN "help" BOOLEAN "backlog" BOOLEAN "detail" BOOLEAN "all" BOOLEAN "clear" BOOLEAN
+   "since-state" BOOLEAN
    "read-if" {:arity :repeatable}
    "criterion" {:arity :repeatable}
    "owner" {:arity :repeatable}
@@ -3333,7 +4226,8 @@ alone, so uncommitted work is left out (status shows it).`)
    "name" {:arity :value}
    "since" {:arity :value}
    "limit" {:arity :value}
-   "message" {:arity :value}})
+   "message" {:arity :value}
+   "reason" {:arity :value}})
 
 # The flags every command accepts.
 (def COMMON-FLAGS ["help"])
@@ -3375,7 +4269,7 @@ alone, so uncommitted work is left out (status shows it).`)
   args)
 
 # The commands that read or write commits, the index or hooks.
-(def NEEDS-GIT {"trailers" true "check-msg" true "hooks" true "report" true "directives" true "apply" true})
+(def NEEDS-GIT {"trailers" true "check-msg" true "hooks" true "report" true "directives" true "apply" true "bind" true})
 
 # Where dev-proc saves the root this command works on, or nil: {:top …} as save-scope gives it. A root
 # reached through a symlink that a repo tracks is not worked on at all: what is written through it
@@ -3439,13 +4333,13 @@ alone, so uncommitted work is left out (status shows it).`)
     # Outside a repo, a root given by --root (or DEV_PROC_ROOT) is as much the person's choice.
     (def origin (cond (and (not git-top) (fm/some-str (args "root"))) :named
                       (and (not git-top) (not bound)) :loose
-                      (or (fm/some-str (args "root")) (and configured (= dir configured))) :named
+                      (or (fm/some-str (args "root")) (and configured (same-path? dir configured))) :named
                       :found))
     # A found work dir that is a dangling link is refused below, not taken for an absent one.
     (when (or (not dir) (not ((if (= origin :found) present? exists?) dir)))
       (cond
         (fm/some-str (args "root")) (die-missing-root (or ((args :from) "root") "--root") dir)
-        (and configured (= dir configured)) (die-missing-root "dev-proc.root" dir)
+        (and configured (same-path? dir configured)) (die-missing-root "dev-proc.root" dir)
         (die-no-work-dir (if (or git-top bound) "from here up to the repo root" "from here up to /"))))
     (def desc (root-desc dir top configured origin git-top))
     # A work dir the checkout points elsewhere is a failure of this root, not an absent one.

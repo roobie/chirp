@@ -6,11 +6,14 @@ What changed for people who use chirp, newest first; the binary carries this fil
 
 ### Added
 
-- `dev-proc log <unit> [--since <date>] [--limit <n>] [--json]` lists HEAD-reachable commits advancing one unit, combining `Work: <id>` trailers and unit-folder path history across rescopes and merged branches.
+- `dev-proc log <unit> [--since <date>] [--limit <n>] [--json]` lists HEAD-reachable commits advancing one unit, combining `Work: <id>` trailers and unit-folder path history across rescopes and merged branches; `--since-state` adds an opt-in bounded advisory audit of `Work:` commits since `STATE.md` last changed (`ok`, `no-history`, or `incomplete-history`).
+- `dev-proc hold <unit|B-…> "reason"` sets `awaiting: owner` and `awaiting_since: YYYY-MM-DD` (preserving the date when re-holding, and preserving the leading hold reason across `note <unit> next`) or `needs: owner` on backlog items.
+- `dev-proc bind [<unit> | --clear]` binds a worktree (worktree-local git dir) to an active team unit for `status`, `trailers`, and `check-msg`.
 - `dev-proc` adds explicit `awaiting_since: YYYY-MM-DD` front matter (exported in `status --json`, cleared with `awaiting` on `release`/`apply`, and validated in `check`), decision importance (`cornerstone` and `structural`, managed via `importance`), saved out-of-band roots (`save` and committed `save = true`), cross-repo refs (`<repo>:<path>[#symbol]` mapped in global `dev-proc-repo.<repo>.path`), backlog management commands (`priority`, `drop`, `note`, `release`, plus `## Done-when` criteria import in `new --from`), shell completion (`--complete`), and an owner directives channel (`directives`, `apply`, and `Directive:` trailers).
 
 ### Changed
 
+- `dev-proc` splits `SKILL.md` into an operational core and five on-demand guides under `references/` (all bundled and installed by `chirp --dev-proc --install`), requires `--reason` on `phase --force`, warns on stderr when `phase finalize` runs for delivery with empty/template `## Evidence` (`--scrap` suppresses it), and refuses stray positional arguments and invalid flag combinations in `record`.
 - `dev-proc` retires `STATE.md`'s `## Log` section and the per-commit `state-gaps` check: git commits carrying `Work: U-…` trailers are the chronological unit log, `STATE.md` holds only living state under a single writer, and `note <unit> log` is now a usage error (exit 2) pointing to `dev-proc log <unit>`. Existing units with legacy `## Log` sections remain silently accepted.
 - `dev-proc` bounds directory-entry and git-output reads, compares the working tree directly against `HEAD` before deleting documents in `close`/`drop`/`record --supersedes`, refuses refused-git repositories rather than treating them as having no history, and warns in `check-msg` when `Work:` trailers are not in git's final trailer block.
 
