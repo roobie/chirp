@@ -21,8 +21,32 @@
   (and (<= (+ pos (length lit)) (length s))
        (= lit (string/slice s pos (+ pos (length lit))))))
 
+(defn some-str [s] (when (and s (not= s "")) s))
+
+# Stand-ins for the multiline-regex anchors the Node original used.
+(defn word? [c] (or (<= 48 c 57) (<= 65 c 90) (<= 97 c 122) (= c 95)))
+
+(defn line-start? [s i]
+  (or (= i 0) (let [c (s (- i 1))] (or (= c 10) (= c 13)))))
+
+(defn eol [s i]
+  (var e i)
+  (while (and (< e (length s)) (not= (s e) 10) (not= (s e) 13)) (++ e))
+  e)
+
+(defn skip-ws [s i]
+  (var j i)
+  (while (and (< j (length s)) (ws? (s j))) (++ j))
+  j)
+
 (defn fm-get [fm k]
   (when fm (get (find |(= ($ 0) k) fm) 1)))
+
+# A backlog item's priority: zero, or one to six digits with no leading zero. Front matter holds
+# strings only, so it is written as one ("2"). The one rule for dev-proc, which writes it, and
+# dev-drive, which reads it.
+(defn valid-priority? [s]
+  (truthy? (peg/match ~(* (+ "0" (* (range "19") (between 0 5 (range "09")))) -1) s)))
 
 (defn- sp? [c] (or (= c 32) (= c 9)))
 
@@ -79,11 +103,17 @@
         (array/push out @[k parsed]))
       out)))
 
-(defn parse-doc [text]
+# The front matter block as raw text, apart from the body, for a reader whose values are not all
+# strings (a memory file nests its type under `metadata`); `:raw` is nil when there is no block.
+(defn split-doc [text]
   (def loc (locate text))
-  (unless loc (break {:fm nil :body text}))
+  (unless loc (break {:raw nil :body text}))
   (def [start stop end] loc)
-  {:fm (decode-fm (string/slice text start stop)) :body (string/slice text end)})
+  {:raw (string/slice text start stop) :body (string/slice text end)})
+
+(defn parse-doc [text]
+  (def {:raw raw :body body} (split-doc text))
+  {:fm (when raw (decode-fm raw)) :body body})
 
 # Renders one value for writing. Plain text stays plain; a value that would not read back as the
 # same string (`a: b`, `# x`, a leading backtick, `true`, `1.5`, ...) is quoted. `list-item?` picks
